@@ -318,6 +318,7 @@ namespace SolidworksExecution.Controllers
                 case "add_routing_point":      return _service.AddRoutingPoint(request);
                 case "connector_cavities":     return _service.ConnectorCavities(request);
                 case "add_connector_pins":     return _service.AddConnectorPins(request);
+                case "make_routing_clip":      return _service.MakeRoutingClip(request);
                 case "start_route":            return _service.StartRoute(request);
                 case "route_path":             return _service.RoutePath(request);
                 case "route_covering":         return _service.RouteCovering(request);

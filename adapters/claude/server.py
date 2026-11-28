@@ -2384,6 +2384,62 @@ def add_connector_pins(
 
 
 @mcp.tool(structured_output=False)
+def make_routing_clip(
+    seat_point: str,
+    axis_direction: str,
+    offset_direction: str,
+    sizes: str = "[]",
+    half_length: Annotated[float, Field(gt=0)] = 0.002,
+    default_nominal: Annotated[float, Field(ge=0)] = 0.0,
+    rotation_point: str = "",
+    replace_existing: bool = False,
+) -> str:
+    """Make the ACTIVE PART (a cable clip or tie mount; local CAD copies only: it edits the
+    part) a SOLIDWORKS Routing clip, as the Routing help asks for clips ("Requirements for Using
+    Cable Clips"): two route points RPoint1 / RPoint2 on the bundle axis, an axis through them
+    named 'Clip Axis' (what Auto Route / Route Through Clip pick), an axis named 'Axis of
+    Rotation' (the mounting axis), a FilterSketch with NominalDiameter / InnerDiameter /
+    OuterDiameter, one configuration per bundle size, and the Routing component type clip
+    (electrical). Bumps state_version; save the part after.
+    seat_point: JSON [x, y, z] (m, part coordinates): where a bundle of zero diameter would lie,
+        i.e. the point of the seat under the bundle axis, at the middle of the clip. Read the
+        seat from the model, not from a drawing note: a pocket floor in the clip head is not a
+        seat (occupancy_grid of the clip gives its real top surface; probe a tube with
+        check_path_clearance before trusting a height).
+    axis_direction: JSON [x, y, z]: the bundle direction through the clip.
+    offset_direction: JSON [x, y, z]: from the seat toward the bundle centre; must be a
+        principal axis of the part (the normal of one of its three default planes) and
+        perpendicular to axis_direction.
+    half_length (m): the route points sit at the bundle centre +/- this along the axis (the two
+        ends of the seat).
+    sizes: JSON [{"name": "bundle 6mm", "nominal": 0.006, "inner": 0.0055, "outer": 0.0066}, ...]
+        (m): one configuration per size (added when missing). In each, the route points are at
+        seat_point + nominal / 2 along offset_direction (a bundle of that diameter rests on the
+        seat), and the FilterSketch dimensions carry nominal / inner / outer (the bundle range
+        the size takes; make the ranges overlap so every diameter has a size).
+    default_nominal (m): the bundle diameter of the configurations not named in sizes (the
+        part's existing ones); default the first size.
+    rotation_point: JSON [x, y, z] (m): a point of the Axis of Rotation, which runs along
+        offset_direction (default seat_point).
+    replace_existing: delete the clip features of an earlier call first (ClipSeat, ClipPoints,
+        RPoint1 / RPoint2, Clip Axis, ClipRotation, Axis of Rotation, FilterSketch); without it
+        a part that has any of them is refused (CLIP_EXISTS). Configurations are kept.
+    The seat plane (ClipSeat) is an offset of a default plane with a configuration-specific
+    distance; the part's geometry is not changed. Needs the Routing add-in (ROUTING_NOT_LOADED).
+    Returns the features made and, read back per configuration after all configurations were
+    rebuilt: seat_plane_offset_mm, rpoint1_mm / rpoint2_mm (part coordinates) and the filter
+    diameters; routing_points, routing_component (component_type 14 = clip), warnings."""
+    params = {"seat_point": seat_point, "axis_direction": axis_direction,
+              "offset_direction": offset_direction, "sizes": sizes,
+              "half_length": half_length, "replace_existing": replace_existing}
+    if default_nominal > 0:
+        params["default_nominal"] = default_nominal
+    if rotation_point.strip():
+        params["rotation_point"] = rotation_point
+    return _call("make_routing_clip", params)
+
+
+@mcp.tool(structured_output=False)
 def import_from_to(
     from_to: str,
     cable_library: str = "",

@@ -458,3 +458,62 @@ synthetic corridor smoke test in ~5.6 s) and live read-only against a ~1,000-com
 Limits: `plan_probe_sizes` only creates graph nodes at path endpoints (not mid-path branch starts);
 `find_corridor` uses a uniform `bend_radius` per search; `route_follow` `timings_s` omits an open
 document count.
+
+## Session 12 (cable clips as Routing clips: make_routing_clip)
+
+Done:
+- `make_routing_clip` (new, `Services/SolidWorksService.RoutingClip.cs`): turns the active part into
+  a SOLIDWORKS Routing clip the way the Routing help asks ("Requirements for Using Cable Clips",
+  `sldpiping.chm`): reference plane `ClipSeat` offset from the default plane normal to
+  `offset_direction`, sketch `ClipPoints` with two points, route points `RPoint1` / `RPoint2`, the
+  axes `Clip Axis` (through the two points) and `Axis of Rotation` (along `offset_direction`), a
+  `FilterSketch` with the dimensions `NominalDiameter` / `InnerDiameter` / `OuterDiameter`, one
+  configuration per bundle size (`sizes`), component type clip. The seat plane offset and the filter
+  dimensions are configuration specific: route points at seat + nominal / 2, so a bundle of the
+  configuration's diameter rests on the seat. `replace_existing` deletes the clip features of an
+  earlier call and rebuilds them (configurations are kept).
+
+API lessons:
+- `IModelDoc2.InsertRoutePoint()` with a sketch point selected only opens its PropertyManager;
+  `ISldWorks.RunCommand(-2 /* PmOK */, "")` right after it creates the `RoutePoint` feature.
+- `IModelDoc2.InsertAxis2(true)` with two sketch points selected makes the axis through them
+  (2D or 3D sketch points).
+- `IDimension.SetSystemValue3(value, 3 /* swSetValue_InSpecificConfigurations */, names)`; 2 is
+  ALL configurations (an early experiment used 2 and changed every configuration).
+  `GetSystemValue3(3 /* swSpecifyConfiguration */, names)` answers with the values of the last
+  rebuild of that configuration: for a configuration that another open assembly has loaded it
+  returned the values from before the call although the new ones were stored (seen by activating the
+  configuration). The tool calls `IModelDocExtension.ForceRebuildAll()` before reading back.
+- A dimension added with `IModelDoc2.AddDimension2` opens the Modify box unless the user
+  preference toggle 10 (`swInputDimValOnCreate`) is off: switch it off for the call and restore it.
+- `IFeatureManager.InsertRefPlane(8 /* distance */, d, 0, 0, 0, 0)` on a selected plane; add 256
+  (`OptionFlip`) for the other side. The tool creates the plane, reads its `IRefPlane.Transform`
+  (`ArrayData` 9..11 = origin) and retries flipped when it landed on the wrong side.
+- The Routing API has no "route through clip": `IAutoRoute.CreatePointToPointAutoRoute` connects a
+  selected route point and a clip axis with a spline or orthogonal segments. A route drawn with
+  `route_path` passes through a clip when its polyline runs through the clip's two route points
+  (take them from the tool's `rpoint1_mm` / `rpoint2_mm` and the clip's transform); SOLIDWORKS ties
+  a route to a clip only when the clip is a component of the route sub-assembly or of its parent.
+- Component references (`IComponent2.ComponentReference`, what a from-to import matches) are
+  stored PER CONFIGURATION of the assembly that holds the connectors. In a configuration that has
+  none, `routing_status(route=...)` finds no connector (`not_found` lists every wire end,
+  0 stubs), and the route's wires lose their segment paths in memory (cut lengths stay,
+  `segments_count` 0) until the document is reloaded. Read and edit a route only with a
+  configuration active in which its connectors carry their references.
+- `routing_status(route=<nested path>)` from an assembly ABOVE the one that holds the route matches
+  the wire ends against every component with that reference in the whole tree (hundreds of false
+  `detached` stubs): activate the assembly that holds the route.
+- `insert_component(config=...)` did not apply the configuration (the instance came in on the
+  default one): set it with `set_component_state(referenced_configuration=...)` and read it back.
+
+Read a clip's seat from its geometry: `occupancy_grid` of the clip at 0.25 mm gives the head's top
+surface as a height map (highest occupied voxel per column), and `check_path_clearance` with a tube
+of the bundle diameter at the planned height confirms it. A concave face in the head was a pocket
+floor, not the seat; tubes placed on it cut the head.
+
+Open:
+- Fix `insert_component(config=...)`.
+- `routing_status` should refuse (or warn loudly) when the active configuration gives the route's
+  connectors no reference, instead of reading the route.
+- `make_routing_clip` on a clip ASSEMBLY (assembly route points), and mate references on the clip.
+- `import_from_to` / a small tool to copy component references to every configuration.

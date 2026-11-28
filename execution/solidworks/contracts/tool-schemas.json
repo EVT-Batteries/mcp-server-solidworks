@@ -1082,6 +1082,24 @@
   },
   "output": "-> see execution-response.json - Features[0] = JSON {document, deleted?, exit_face (index, or [{direction, face, face_height_mm}] with several directions), face_height_mm?, sketch (name or list), connection_points[{pin, point, feature, pin_id, direction, location, stub_mm, error?}], created, warnings?}; Status FAILED with code PARTIAL (message names each failed pin and why) when a point was not created"
  },
+ "make_routing_clip": {
+  "description": "Active part (a cable clip / tie mount): makes it a SOLIDWORKS Routing clip. An offset reference plane ClipSeat (IFeatureManager.InsertRefPlane on the default plane normal to offset_direction), a sketch ClipPoints with two points, two route points RPoint1 / RPoint2 (IModelDoc2.InsertRoutePoint, accepted with RunCommand(PmOK)), the axis 'Clip Axis' through them and 'Axis of Rotation' along offset_direction (InsertAxis2 on two sketch points), a FilterSketch with the dimensions NominalDiameter / InnerDiameter / OuterDiameter, one configuration per size with configuration-specific seat offset and filter values (IDimension.SetSystemValue3, specific configurations), then IModelDocExtension.ForceRebuildAll and the Routing component type clip (electrical). Fails with ROUTING_NOT_LOADED without the Routing add-in, CLIP_EXISTS when the part already has clip features and replace_existing is false. Bumps state_version.",
+  "input": {
+   "operation_id": "string (required, unique idempotency key)",
+   "state_version": "integer (required, must match current execution state)",
+   "params": {
+    "seat_point": "string (required - JSON [x,y,z] m, part coordinates: the seat point under the bundle axis, at the middle of the clip)",
+    "axis_direction": "string (required - JSON [x,y,z]: the bundle direction)",
+    "offset_direction": "string (required - JSON [x,y,z]: seat to bundle centre; a principal axis of the part, perpendicular to axis_direction)",
+    "sizes": "string (optional, default '[]' - JSON [{name, nominal, inner, outer}] m: one configuration per bundle size)",
+    "half_length": "number (optional, default 0.002 m - bundle centre to each route point)",
+    "default_nominal": "number (optional, m - bundle diameter of the configurations not in sizes; default the first size)",
+    "rotation_point": "string (optional - JSON [x,y,z] m: a point of the Axis of Rotation; default seat_point)",
+    "replace_existing": "boolean (optional, default false - delete the clip features of an earlier call first)"
+   }
+  },
+  "output": "-> see execution-response.json - Features[0] = JSON {routing, seat_plane, base_plane, route_points, clip_axis, rotation_axis, filter_sketch, half_length_mm, sizes[{name, added}], configurations[{name, seat_plane_offset_mm, rpoint1_mm, rpoint2_mm, NominalDiameter_mm, InnerDiameter_mm, OuterDiameter_mm}], active_configuration, routing_points, routing_component, steps, deleted?, warnings?}"
+ },
  "import_from_to": {
   "description": "Active assembly: sets component references (IComponent2.ComponentReference), fills empty from-to header definitions (IRoutingSettings.SetFromToListHeaderDefinitions), IRouteManager.ImportFromToList, RunCommand(PmOK) for the pages it opens, finds the new route sub-assembly, optionally IAutoRoute.ConvertGuidelinesToRoute, IElectricalRoute.RouteWires, and reads the route back. Increments state_version.",
   "input": {
