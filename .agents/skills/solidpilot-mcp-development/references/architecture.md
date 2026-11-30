@@ -32,6 +32,21 @@ running in SolidWorks.
 - A modal dialog from another add-in (e.g. SOLIDWORKS CAM on saving an assembly with lightweight
   components) blocks a call with 0 % CPU and `swResponding` true: ask the user to look at the
   SolidWorks window.
+- A long call cannot be watched with the MCP `screenshot` tool: it queues behind the call. Grab
+  the SOLIDWORKS window from Windows instead (`PrintWindow` on the main window handle).
+
+## Attaching to SolidWorks
+
+`Services/SolidWorksService.Attach.cs`. The execution server holds a COM reference to the
+SolidWorks it drives, so a SOLIDWORKS window the user closes stays alive: it keeps the
+`SldWorks.Application` active-object registration but loses its `SolidWorks_PID_<pid>` ROT
+entry, and `Marshal.GetActiveObject` keeps returning it. Every tool then drives an invisible
+instance (no Routing add-in: `ROUTING_NOT_LOADED`; documents open there). Every live SolidWorks
+registers `SolidWorks_PID_<pid>` in the ROT, so `AttachPreferred()` checks the GetActiveObject
+instance's PID against those entries; when it has none and another instance has one, it binds the
+most recently started registered instance through its ROT moniker and releases the stale
+reference. `ensure_ready` / `/health` report `attachedPid`, `instanceWarning` (more than one
+SLDWORKS process) and `attachNote`; the adapter prints the last two only after an MCP restart.
 
 ## Timeouts are recovered, not reported
 

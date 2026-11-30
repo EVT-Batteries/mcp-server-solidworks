@@ -34,7 +34,8 @@ description: >-
 - **Never retry while `SOLIDWORKS_BUSY`.** The STA worker takes one call at a time and a call
   that hangs inside COM keeps running after the adapter's TIMEOUT. Check `/health`; if
   `swResponding` stays false, ask the user to clear or restart SolidWorks. A modal dialog from
-  another add-in also blocks a call with 0 % CPU: ask the user to look at the SolidWorks window.
+  another add-in also blocks a call with 0 % CPU but `swResponding` true (that tells a dialog
+  from a hang): ask the user to look at the SolidWorks window.
 - **Look up every SolidWorks API in the installed interop assembly** before writing code
   (plausible names and overloads often do not exist); snippet in `references/build-and-test.md`.
 - **Use swconst enum values as inlined `int` constants** (`(int)swX_e.swY` casts are fine); never
@@ -56,9 +57,10 @@ description: >-
   `SolidWorks.Interop.sldworks.Environment`).
 - **Never name a PowerShell helper `sp`** (built-in alias) or print with `Write-Output` inside a
   helper that returns a value.
-- **Keep this fork project-agnostic**: code, tool descriptions, contract, tests, README and this
-  skill name no project, company, user or part number (neutral names such as `Plug-1`);
-  workspace settings go in configuration, not code.
+- **Keep this fork project-agnostic**: code, tool descriptions, contract, tests, README,
+  `TODO.md`, `HANDOVER.md` and this skill name no project, company, user, path or part number
+  (neutral names such as `Plug-1`); workspace settings go in configuration, not code. `git grep`
+  the fork for project, company and user names before handing over or committing.
 
 ## Adding or changing a tool
 
@@ -110,8 +112,8 @@ is written follow the rules of the project that uses this repository.
 
 | File | Read when |
 |---|---|
-| `references/architecture.md` | A call fails with `SOLIDWORKS_BUSY` or TIMEOUT; touching adapter errors, adapter-side tools / composites, face / box / tessellation caches, `state_version`, probe sizing, `set_component_state` |
-| `references/build-and-test.md` | Looking up an API signature, restoring packages, building, running Python tests, calling the server before an MCP restart, scripting COM from PowerShell, testing safely, temporary geometry in an assembly |
-| `references/api-lessons-geometry.md` | Sketches (2D / 3D), sweeps, feature selection, rebuild warnings with code 1, interference / measure, surface bodies, screenshots, zoom, isolating components |
+| `references/architecture.md` | A call fails with `SOLIDWORKS_BUSY` or TIMEOUT; tools drive the wrong (closed) SolidWorks instance; touching adapter errors, adapter-side tools / composites, face / box / tessellation caches, `state_version`, probe sizing, `set_component_state` |
+| `references/build-and-test.md` | Looking up an API signature, restoring packages, building, running Python tests, calling the server before an MCP restart, scripting COM from PowerShell or Python, testing safely, temporary geometry in an assembly |
+| `references/api-lessons-geometry.md` | Sketches (2D / 3D), sweeps, feature selection, rebuild warnings with code 1, interference / measure, probe sweeps, surface bodies, screenshots, zoom, isolating components |
 | `references/api-lessons-assemblies.md` | Inserting, nesting, replacing or deleting components; face indices; mates; lightweight / suppression / configurations; large or surface-body models; saving |
-| `references/api-lessons-routing.md` | Anything in the SOLIDWORKS Routing add-in: route edit mode, from-to import, connection points, fan-outs, bends, cycles, coverings |
+| `references/api-lessons-routing.md` | Anything in the SOLIDWORKS Routing add-in: route edit mode, from-to import, connection points, fan-outs, bends, cycles, flatten and drawings, clips, coverings |

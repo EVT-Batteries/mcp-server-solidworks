@@ -123,7 +123,8 @@ Most useful first:
 
 1. **Find faces by geometry.** Let `add_mate` and the face readers select a face by normal, a
    point on it and a tolerance, instead of an index. That removes the slow full face dumps and
-   the part / component index mismatch.
+   the part / component index mismatch. The readers are done (`analyze_assembly` filters faces
+   by kind, axis, `near` and `within`); `add_mate` still selects by index.
 2. **Insert a plug at a mating connector.** One tool that takes a plug model and a mating
    connector, finds both mating faces, inserts the plug flush on the header (or computes its
    pose) and returns its wire-exit point. Done by hand four times so far: read both models'
@@ -157,9 +158,17 @@ Most useful first:
    have live checks only (a C# unit test project or recorded responses).
 5. **Lengths per instance.** `measure_curves` could report the sum along a chain of bundles
    (connector to connector), so wire lengths come out directly.
-5b. **Target length / service loop in `create_3d_path`.** A `target_length` option that inserts
-   a U loop of the depth needed (2d - 4r(2 - pi/2) added for four 90° bends of radius r) on a
-   chosen leg, so equal-length variants need no hand calculation.
+5b. **Target length / service loop in `create_3d_path`.** Variants of one harness must have
+   equal bundle lengths; today the caller bisects a loop size with about 30 draws per bundle. An
+   optional `service_loop` `{after_point, station_m, turn_toward, step, target_length_m,
+   min_radius_m, style}` inserts the loop on the chosen leg, solves its size for the target,
+   draws once, checks the solved length, and fails when the extra length is too small for a loop
+   whose bends keep `min_radius_m`. `style='circle'` (default; harness practice forbids U
+   detours): four corners of a square of side 2R rounded with ~0.95 R, crossing over the incoming
+   leg `step` higher; the length grows ~6.9 mm per mm of R, so solve R by bisection on the
+   fillet math (no draw per step). `style='u'`: depth d in closed form, 2d - 4r(2 - pi/2) added
+   for four 90° bends of radius r. Test: a 1 m straight route lengthened to 1.05 m within 1e-6, no
+   two non-adjacent segments closer than `step`.
 5d. **Change report.** Compare a local copy against the released files (read-only) and list per
    document the added / removed / suppressed components, changed transforms, mates and
    configurations: the input for handing changes back to the CAD owner (building on
@@ -188,5 +197,61 @@ Most useful first:
 14. **Explicit document.** `route_follow` / `start_job`: take the document title to act
     on and activate it, instead of the document that happens to be in front when the job starts
     (a user switching windows sent a job to another assembly).
+### From a review of a harness-routing workflow (agent steps that are generic)
+
+Ranked by value. Py = adapter only, C# = needs the execution server and live SOLIDWORKS.
+
+16. **Offline probe against a saved grid** (Py, small). `check_path_clearance(grid_file=...)` or
+    `probe_grid`: paths / paths_file / names with a diameter or margin per path, checked against
+    an `occupancy_grid` file (filleted polyline sampled, tube radius + margin vs occupied
+    voxels); per path clear, minimum clearance, hits by leg and distance along. No SOLIDWORKS
+    call. `corridor.py` already has grid loading, fillet math and the distance transform. Today
+    every caller writes its own checker script.
+17. **One call per plan iteration** (Py). `check_plan(route, plan, top_document, covering_rule,
+    probe=true|false|'grid', names, out_dir)`: route_path dry run (only problems: sharp
+    junctions, no room, cycles), plan_probe_sizes, sized probe in batches, switch back to the
+    route document; one compact verdict, full files in out_dir. Replaces caller-side loop scripts
+    that call the execution server over HTTP and so lose adapter-only parameters
+    (`frame_component`, `limit`, `max_paths` batching).
+18. **SOLIDWORKS activity / dialogs** (Py, ctypes). `sw_activity(cpu_window_s, dialogs, grab_path)`,
+    answered by the adapter without queueing behind the STA thread: main window title, CPU %,
+    open dialogs with text and buttons, optional PrintWindow grab. `start_job(auto_answer=[{contains,
+    button}])` for known prompts. Complements 12.
+19. **Bundle lengths from a route** (Py). `route_bundle_lengths(route, bundles={name: [wires]},
+    terminations, prior_weight, min_mm)`: segments grouped by wire set, stub and fan legs added
+    per end, least-squares equivalent lengths where sets do not match exactly; per bundle length,
+    source (exact_set / lsq / end_leg), matrix rank, per-wire residual. Related to 5.
+20. **Clip map** (Py, maybe a small C# read). `clip_map(clips, frame_component, plan, diameters,
+    configurations, apply_sizes)`: per clip its route points in the frame, the smallest size
+    configuration >= the bundle diameter, the plan path passing it (height, lateral offset,
+    angle, held), and the spread of the clip-to-connector offset across configurations.
+21. **Interference with a temporary configuration swap** (Py). `check_interference(
+    use_configurations={file_fragment: config}, restore=true)`: switch surface-only parts to
+    their solid configuration, check, switch back, report the restore.
+22. **Predicted wire lengths before drawing** (Py). `plan_probe_sizes` also returns each wire's
+    predicted routed length (fillets + fan legs + stubs) and per-variant deltas against a
+    tolerance. Feeds 5b.
+23. **Route plan from an existing route** (Py). `export_route_plan(route, frame)` or
+    `measure_curves(as_route=true, split_at_nodes=true)`: a `{fan_out, paths}` plan with
+    branches split at nodes and stub ends dropped, ready for route_path / route_follow.
+24. **`connector_cavities` numbering and search** (C#). `numbering.scheme` (counter-clockwise,
+    serpentine), `max_depth` for recessed rows, `min_size` relative to the terminal, and
+    `digits=true` to list small faces near the rear face with their loop count (moulded numbers).
+25. **Terminations from a table** (Py, small). `routing_status(terminations_table=<csv>,
+    terminations_map={REF: housing} | 'auto')`, auto matching by the connector part's file or
+    part-number property.
+26. Smaller: the `route_path` dry run should simulate the new route-point ends that earlier
+    paths of the same call create (C#); `screenshot(isolate)` still shows other routes' tubes.
+
+### Bugs found in review
+
+- **`routing_status` wires without a path carry no `segments` key** (`Routing.cs`: set only when
+  `GetRouteSegmentIDs` returns an array, exception swallowed). When every wire is detached,
+  `wires_without_path` returns None and an empty covering export names no wire. Always emit
+  `segments: []`. C# one-liner, rebuild.
+- **`insert_component(config=...)` does not apply the configuration**; callers set it afterwards
+  with `set_component_state(referenced_configuration=...)`.
+- **`ensure_ready` schema** lacks `attached_pid` (the adapter returns it).
+
 15. **Upstream.** The tools are generic (no project, company or user names in the code). Consider proposing them to
    `eyfel/mcp-server-solidworks` (AGPL-3.0; upstream also asks for a CLA).

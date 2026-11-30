@@ -29,7 +29,8 @@ Tools built and live-tested (details in TODO.md "Added" and in each tool's descr
   (`GET /api/tool/result/{operationId}`), stale-instance attach (`AttachPreferred`, `attachedPid`),
   face cache keyed on `GetUpdateStamp()`.
 
-Offline checks last run: 43 pytest passing (contract sync for 81 tools, corridor smoke test).
+Offline checks last run: 75 pytest passing (contract sync, plan validation and fillet geometry,
+corridor smoke test).
 Not yet exercised live: `route_follow` with `reimport` / `draw` as one call (its steps are the tools
 the replaced client drivers called), the draw path of `route_path` kink checks (`SHARP_JUNCTION`).
 
@@ -43,9 +44,9 @@ Unreviewed (taken by the agent without the user; confirm or reverse):
 
 - Busy gate: a call that cannot start within 20 s fails with `SOLIDWORKS_BUSY`.
 - `create_3d_path` draws with sketch inference, automatic relations and snaps off.
-- Defaults: `check_interference` / `component_status` budgets (`time_budget_s` 60, `max_paths` 24,
-  `max_kink_deg` 15, concentric span 8 mm); counts-only results by default for `check_rebuild`,
-  `save_document`, `routing_status`.
+- Defaults: `check_interference` / `component_status` `time_budget_s` 60; `check_path_clearance`
+  `max_paths` 24; `route_path` / `routing_status` `max_kink_deg` 15; concentric span 8 mm;
+  counts-only results by default for `check_rebuild`, `save_document`, `routing_status`.
 - `check_path_clearance` and `route_path` refuse rather than guess (`SELECTION_FAILED`,
   `WRONG_DOCUMENT`, `END_NOT_ON_ROUTE`, `SHARP_JUNCTION`, `INVALID_PARAMETER` above `max_paths`).
 - Adapter-side `.xlsx` reading with the standard library (no openpyxl dependency).
@@ -55,12 +56,11 @@ Unreviewed (taken by the agent without the user; confirm or reverse):
 Routing and lengths:
 
 - `route_path(target_length / vary)`: solve one free parameter (service-loop radius, node station) for
-  a target wire length. Proposal for equal-length service loops: optional `service_loop`
-  `{after_point, station_m, turn_toward, step, target_length_m, min_radius_m}`: a flat full circle
-  (square of side 2R, corners rounded 0.95 R) on one leg, R bisected on the theoretical filleted-
-  polyline length (about 6.9 m of route per m of R), drawn once, solved length checked; error when R
-  falls below `min_radius_m`. Test: 1 m straight route with a loop for 1.05 m to 1e-6, no two
-  non-adjacent segments closer than `step`.
+  a target wire length. The equal-length service loop itself is TODO.md 5b.
+- `routing_status` wires: `Routing.cs` sets a wire's `segments` only when `GetRouteSegmentIDs`
+  returns an array (the try / catch swallows the rest), so a wire with no path has no key, and
+  `assembly_math.wires_without_path` returns None (nothing concluded) when every wire is detached.
+  Always emit `segments: []` (C# one-liner, needs a rebuild).
 - Predicted wire lengths in a dry run (route segments a wire runs through plus both stubs); today the
   caller sums `dry_run` geometry with `routing_status` segments.
 - `routing_status(route, as_branches=True)` and `route_path(bundles=[...])`: read a network as
@@ -81,9 +81,9 @@ Routing and lengths:
 - `routing_status`: per-wire connector-end length (stub + fan-out) apart from shared segments;
   refuse or warn when the active configuration gives the route's connectors no component reference;
   a tool to copy component references to every configuration.
-- `route_covering(export)`: say why a list is empty; placement check per mated connector (which face
-  of the plug sits in the header).
-- `route_follow`: validate the plan before the import; `max_follow_move` stop before the draw;
+- Placement check per mated connector (which face of the plug sits in the header): a plug whose
+  only connection point is on its mating face can sit backwards with no error anywhere.
+- `route_follow`: `max_follow_move` stop before the draw;
   re-import without save prompts (close replaced documents without saving, report a blocking
   dialog); take the document title to act on instead of the front document.
 
@@ -94,7 +94,7 @@ Clash checks and planning:
   null for a route cable inside a sub-assembly: report "not measured". Many-body components cost one
   Measure per body pair.
 - `check_path_clearance` leaves the assembly marked modified and the temporary part file locked until
-  a later call deletes it; a path with a sweep that fails is listed in `unswept_paths`.
+  a later call deletes it.
 - `plan_probe_sizes` creates graph nodes only at path endpoints (not mid-path branch starts);
   `find_corridor` uses one `bend_radius` per search; check whether moving nested components always
   bumps the top assembly's `GetUpdateStamp()`.
@@ -172,7 +172,7 @@ Part and sketch tools:
 
 1. Read this file, then `TODO.md` "Next improvements" (ranked) and the skill for build and test steps.
 2. Rebuild the execution server per the skill; commit the rebuilt `bin/Debug` files with the source.
-3. Pick from "Open items": the most used by the workspace skills is the equal-length service loop /
-   target-length solve, then `as_branches` + `bundles`, then `edit_sketch_entities`.
+3. Pick from "Open items": the most used by the workspace skills is the equal-length service loop
+   (TODO.md 5b) / target-length solve, then `as_branches` + `bundles`, then `edit_sketch_entities`.
 4. Run the offline pytest suite (contract sync) before handing over; `git grep` the fork for project,
    company and user names before every commit.
