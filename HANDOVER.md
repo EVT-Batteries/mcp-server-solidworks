@@ -517,3 +517,59 @@ Open:
   connectors no reference, instead of reading the route.
 - `make_routing_clip` on a clip ASSEMBLY (assembly route points), and mate references on the clip.
 - `import_from_to` / a small tool to copy component references to every configuration.
+
+## Session 13 (rebuild warnings without a code, deleting components)
+
+Done:
+- `check_rebuild`: an item that What's Wrong reports with code 1 ("unknown") now carries
+  `sub_features`: every sub-feature (3 levels) with an error code of its own, and for a sketch
+  sub-feature its solve status (`ISketch.GetConstrainedStatus`) and its dangling / over-defining /
+  broken relations (`ISketchRelationManager.GetRelationsCount(1 / 2 / 6)`); clean ones are left
+  out. A `FabricatedRoute` warning with code 1 also carries a `hint`: its What's Wrong text is
+  usually "from/to file for this assembly has been updated" (the from-to list was rewritten after
+  the import); fix: re-import (`import_from_to(replaces=...)` / `route_follow`), redraw from the
+  plan and compare the cut lengths.
+- `delete_components` (new, `Services/SolidWorksService.DeleteComponents.cs`): deletes component
+  instances the ACTIVE assembly holds directly (`IComponent2.Select4` + 
+  `IModelDocExtension.DeleteSelection2(0)`), from every configuration, with their mates; nested
+  components are refused (`NESTED_COMPONENT`: open the sub-assembly), all names are resolved first
+  (a typo deletes nothing), `dry_run` lists them (file, suppression, mate count), the result lists
+  the files and `files_still_used`; never deletes files. Tested on 16 suppressed components without
+  mates.
+
+API lessons:
+- What's Wrong (`IModelDocExtension.GetWhatsWrong`) and `IFeature.GetErrorCode2` give code 1 for a
+  route warning; the reason is only in the dialog's Description column. `RunCommand(809
+  /* swCommands_Whats_Wrong */)` returned true but opened no dialog for a warnings-only document
+  (UI Automation found no window), so the text cannot be read that way; the user reads it with a
+  right-click on the feature > What's Wrong.
+- A route's from-to timestamp: regenerating the from-to file after the import makes the route warn
+  on every rebuild, although wires and geometry are fine. The API has no "Re-import From/To"
+  (only the GUI command `swCommands_Reimport_From_To_Lst = 2861`); a replace-import plus a redraw
+  of the same plan gives the same route.
+- A suppressed component keeps the file path stored at its last load: after a Pack and Go,
+  `component_status` showed suppressed parts pointing into the ORIGINAL folder while
+  `file_dependencies` (search rules) resolved them to the copy. Unsuppressing such a component
+  would load the original. Delete placeholders that are no longer used instead of leaving them
+  suppressed.
+
+Open:
+- `check_rebuild` could read the What's Wrong text another way (the dialog after a rebuild with
+  "Display What's Wrong during rebuild" on), if the hint proves not enough.
+- `delete_components` for nested components (edit the sub-assembly in context).
+
+Same session, later: from-to lists kept in sync with their routes.
+- `routing_status(route, from_to=<xlsx>)` (adapter-side): `from_to_check` compares the list with
+  the route's `<route file>-fromToList.xml` (SOLIDWORKS' copy of its last import: wire, spec,
+  from / to ref, part, pin, colour; colour case ignored) and the file dates:
+  `in_sync`, `added`, `removed`, `changed` (`route_vs_file` per field), `newer_than_import`,
+  `action`. The `.xlsx` is read with the standard library (zipfile + ElementTree, first sheet,
+  shared and inline strings): the adapter needs no openpyxl. Tests: `tests/test_from_to_check.py`.
+- `route_follow(reimport=True, draw=True)`: snapshots every wire's cut length before the
+  re-import and reports `length_change` (max, wires over 0.1 mm, wires missing before) after the
+  draw; the one-call refresh for a from-to change with unmoved connectors.
+- `check_rebuild`'s route hint names both.
+- Finding: SOLIDWORKS keeps the source path and date inside the route assembly, not in the
+  `-fromToList.xml`; the XML's modification time (written at the import) stands in for the import
+  date. A converter that rewrites an unchanged list makes every route warn: write a from-to list
+  only when its rows change.

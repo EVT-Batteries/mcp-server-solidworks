@@ -294,6 +294,7 @@ namespace SolidworksExecution.Controllers
                 case "component_status":       return _service.ComponentStatus(request);
                 case "file_dependencies":      return _service.FileDependencies(request);
                 case "set_component_state":    return _service.SetComponentState(request);
+                case "delete_components":      return _service.DeleteComponents(request);
                 case "manage_configurations":  return _service.ManageConfigurations(request);
                 case "analyze_slddrw_test":    return _service.AnalyzeDrawing(request);
                 case "get_selection":          return _service.GetSelection(request);

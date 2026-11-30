@@ -111,6 +111,7 @@
     <Compile Include="Services\SolidWorksService.Placement.cs" />
     <Compile Include="Services\SolidWorksService.Replace.cs" />
     <Compile Include="Services\SolidWorksService.Health.cs" />
+    <Compile Include="Services\SolidWorksService.DeleteComponents.cs" />
     <Compile Include="Services\SolidWorksService.ComponentState.cs" />
     <Compile Include="Services\SolidWorksService.FileDependencies.cs" />
     <Compile Include="Services\SolidWorksService.Configuration.cs" />

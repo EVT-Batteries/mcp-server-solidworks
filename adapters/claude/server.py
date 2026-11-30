@@ -827,6 +827,24 @@ def file_dependencies(
 
 
 # ---------------------------------------------------------------------------
+# Tool: delete_components
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def delete_components(components: str, dry_run: bool = False) -> str:
+    """Delete component instances from the ACTIVE assembly (changes the model unless dry_run;
+    does NOT save; files on disk are never deleted). components: JSON list of names or instance
+    paths of components the active assembly holds DIRECTLY ('Part-1'); a nested one is refused
+    (NESTED_COMPONENT): open its sub-assembly and delete it there. If any name is not found,
+    nothing is deleted. Unlike suppression (set_component_state), a deleted component is gone
+    from EVERY configuration, and SOLIDWORKS deletes its mates with it. Suppressed components can
+    be deleted. dry_run=True only lists them (file, suppression, mate count). Returns deleted,
+    still_present (should be empty), files (the deleted instances' files) and files_still_used
+    (files other instances of the assembly still use). Run check_rebuild before saving, and check
+    that the files are no longer referenced (file_dependencies of the top) before removing them."""
+    return _call("delete_components", {"components": components, "dry_run": dry_run})
+
+
+# ---------------------------------------------------------------------------
 # Tool: set_component_state
 # ---------------------------------------------------------------------------
 @mcp.tool(structured_output=False)
@@ -2098,7 +2116,7 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
                    csv_path: str = "", compare_to: str = "", csv_note: str = "",
                    check_stubs: bool = True,
                    stub_tolerance_mm: Annotated[float, Field(gt=0)] = 0.05,
-                   compact: bool = False) -> str:
+                   compact: bool = False, from_to: str = "") -> str:
     """Read SOLIDWORKS Routing state (read-only, does NOT change state_version).
     Always: whether the Routing add-in is loaded and its cable / component library files;
     verbose=True: every library file location and the from-to header definitions (an EMPTY one
@@ -2142,7 +2160,23 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
     place): re-import (import_from_to replaces=..., or route_follow) to fix it. not_found: wire
     ends whose connector or pin was not found in the active assembly.
     compact=True: route.wires / segments as counts, keeping only wires with errors or sharp
-    bends, and stub_check.stubs dropped (detached kept)."""
+    bends, and stub_check.stubs dropped (detached kept).
+    from_to (with route): the from-to .xlsx the route was (or will be) imported from. Adds
+    from_to_check: the list compared wire by wire with the route's own copy of its last import
+    (<route file>-fromToList.xml: wire, spec, from / to ref, part number and pin, colour) and
+    the file dates. in_sync=false (wires added / removed / changed) or newer_than_import=true
+    (SOLIDWORKS then warns "from/to file for this assembly has been updated" on every rebuild,
+    check_rebuild: FabricatedRoute code 1) -> re-import: route_follow(route, plan, from_to,
+    cable_library, reimport=True, draw=True) redraws the same plan in one call."""
+    if from_to.strip() and not route.strip():
+        raise ToolError("routing_status: from_to needs route (the route whose import to compare).")
+    if from_to.strip():
+        raw, pl = _call_json("routing_status", _routing_status_params(
+            route, verbose, connectors, terminations, max_kink_deg, check_stubs, stub_tolerance_mm))
+        pl["from_to_check"] = _from_to_check(pl, route, from_to)
+        if compact:
+            _compact_status(pl)
+        return _text_with(raw, pl)
     params = {"route": route, "verbose": verbose}
     if max_kink_deg != 15.0:
         params["max_kink_deg"] = max_kink_deg
@@ -2181,6 +2215,160 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
         else:
             text += f" | changed_over_1mm={len(changed)}: {', '.join(changed)}"
     return text
+
+
+def _routing_status_params(route: str, verbose: bool, connectors: str, terminations: str,
+                           max_kink_deg: float, check_stubs: bool, stub_tolerance_mm: float) -> dict:
+    params = {"route": route, "verbose": verbose}
+    if max_kink_deg != 15.0:
+        params["max_kink_deg"] = max_kink_deg
+    if connectors.strip():
+        params["connectors"] = connectors
+    if terminations.strip():
+        params["terminations"] = terminations
+    if route.strip() and check_stubs:
+        params["check_stubs"] = True
+        params["stub_tolerance_mm"] = stub_tolerance_mm
+    return params
+
+
+_XLSX_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+            "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+            "rel": "http://schemas.openxmlformats.org/package/2006/relationships"}
+
+
+def _xlsx_first_sheet_rows(path: str) -> list:
+    """Cell texts of the FIRST sheet of an .xlsx (the sheet SOLIDWORKS reads), standard library
+    only: [[cell, ...], ...] with gaps filled by ''."""
+    import re
+    import zipfile
+    import xml.etree.ElementTree as ET
+    ns = _XLSX_NS
+    with zipfile.ZipFile(path) as z:
+        shared = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            for si in ET.fromstring(z.read("xl/sharedStrings.xml")).findall("m:si", ns):
+                shared.append("".join(x.text or "" for x in si.iter(f"{{{ns['m']}}}t")))
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        first = wb.find("m:sheets/m:sheet", ns)
+        rid = first.get(f"{{{ns['r']}}}id")
+        rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        target = next(r.get("Target") for r in rels.findall("rel:Relationship", ns) if r.get("Id") == rid)
+        target = target.lstrip("/")
+        sheet = ET.fromstring(z.read(target if target.startswith("xl/") else "xl/" + target))
+    rows = []
+    for row in sheet.iter(f"{{{ns['m']}}}row"):
+        cells = {}
+        for c in row.findall("m:c", ns):
+            col = re.match(r"[A-Z]+", c.get("r", "A")).group(0)
+            idx = 0
+            for ch in col:
+                idx = idx * 26 + (ord(ch) - 64)
+            v = c.find("m:v", ns)
+            if c.get("t") == "s" and v is not None:
+                text = shared[int(v.text)]
+            elif c.get("t") == "inlineStr":
+                text = "".join(x.text or "" for x in c.iter(f"{{{ns['m']}}}t"))
+            else:
+                text = v.text if v is not None and v.text is not None else ""
+            cells[idx] = text
+        if cells:
+            rows.append([cells.get(i, "") for i in range(1, max(cells) + 1)])
+        else:
+            rows.append([])
+    return rows
+
+
+def _norm_cell(v) -> str:
+    s = str(v if v is not None else "").strip()
+    try:
+        f = float(s)
+        if f.is_integer():
+            return str(int(f))
+    except ValueError:
+        pass
+    return s
+
+
+def _from_to_file_wires(path: str) -> dict:
+    """{wire: {field: value}} from a SOLIDWORKS from-to .xlsx (headers Wire, Spec, From Ref,
+    Partno, Pin, To Ref, Partno, Pin, Color on the first non-empty header row)."""
+    rows = _xlsx_first_sheet_rows(path)
+    hdr_i = next((i for i, r in enumerate(rows) if r and _norm_cell(r[0]).lower() == "wire"), None)
+    if hdr_i is None:
+        raise ToolError(f"from_to: no header row starting with 'Wire' in the first sheet of {path}")
+    keys = ["wire", "spec", "from_ref", "from_part", "from_pin", "to_ref", "to_part", "to_pin", "color"]
+    out = {}
+    for r in rows[hdr_i + 1:]:
+        cells = [_norm_cell(v) for v in (r + [""] * 9)[:9]]
+        if cells[0]:
+            out[cells[0]] = dict(zip(keys[1:], cells[1:]))
+    return out
+
+
+def _route_list_wires(xml_path: str) -> dict:
+    """{wire: {field: value}} from a route's <route file>-fromToList.xml (SOLIDWORKS' copy of
+    its last from-to import)."""
+    import xml.etree.ElementTree as ET
+    root = ET.parse(xml_path).getroot()
+    q = lambda tag: "{http://www.solidworks.com/fromToList}" + tag  # noqa: E731
+    fields = {"spec": "partNumber", "from_ref": "fromCompRef", "from_part": "fromCompPart",
+              "from_pin": "fromPinRef", "to_ref": "toCompRef", "to_part": "toCompPart",
+              "to_pin": "toPinRef", "color": "colour"}
+    out = {}
+    for d in root.iter(q("fromToData")):
+        def val(tag):
+            e = d.find(q(tag))
+            return _norm_cell(e.get("value") if e is not None else "")
+        name = val("wireName")
+        if name:
+            out[name] = {k: val(tag) for k, tag in fields.items()}
+    return out
+
+
+def _from_to_check(pl: dict, route: str, from_to: str) -> dict:
+    """Compare a from-to .xlsx with the route's copy of its last import, and the file dates."""
+    files = [a.get("file") for a in pl.get("route_assemblies") or []
+             if a.get("component") == route or str(a.get("component", "")).split("/")[-1] == route.split("/")[-1]]
+    if not files or not files[0]:
+        return {"error": f"route '{route}' not among route_assemblies: its file is unknown"}
+    route_file = files[0]
+    xml_path = os.path.splitext(route_file)[0] + "-fromToList.xml"
+    res: dict = {"from_to": from_to, "route_list": xml_path}
+    if not os.path.isfile(from_to):
+        res["error"] = "from_to file not found"
+        return res
+    if not os.path.isfile(xml_path):
+        res["error"] = "the route has no -fromToList.xml next to its file (not imported from a list?)"
+        return res
+    new, old = _from_to_file_wires(from_to), _route_list_wires(xml_path)
+    changed = []
+    for w in new:
+        if w in old:
+            diffs = {k: [old[w].get(k, ""), v] for k, v in new[w].items()
+                     if k != "color" and old[w].get(k, "") != v
+                     or k == "color" and old[w].get(k, "").lower() != v.lower()}
+            if diffs:
+                changed.append({"wire": w, "route_vs_file": diffs})
+    res["added"] = sorted((w for w in new if w not in old), key=_wire_sort_key)
+    res["removed"] = sorted((w for w in old if w not in new), key=_wire_sort_key)
+    res["changed"] = changed
+    res["in_sync"] = not (res["added"] or res["removed"] or changed)
+    file_t, list_t = os.path.getmtime(from_to), os.path.getmtime(xml_path)
+    res["file_modified"] = datetime.fromtimestamp(file_t).isoformat(timespec="seconds")
+    res["route_list_written"] = datetime.fromtimestamp(list_t).isoformat(timespec="seconds")
+    res["newer_than_import"] = file_t > list_t + 1.0
+    if not res["in_sync"]:
+        res["action"] = ("re-import: the route was imported from a different list "
+                         "(route_follow(route, plan, from_to, cable_library, reimport=True, draw=True))")
+    elif res["newer_than_import"]:
+        res["action"] = ("same wires, but the file is newer than the import: SOLIDWORKS warns 'from/to "
+                         "file for this assembly has been updated' until it is re-imported "
+                         "(route_follow ... reimport=True, draw=True); regenerating an unchanged list "
+                         "should not rewrite the file")
+    else:
+        res["action"] = "none"
+    return res
 
 
 def _compact_status(pl: dict) -> None:
@@ -2907,7 +3095,11 @@ def route_follow(
        errors, max kink, detached stubs); status_path: the full status JSON; csv_path /
        compare_to / csv_note: the wire table as routing_status writes it.
     Usual loop: reimport=True, draw=False; fix plan_out by hand where the summary shows a
-    problem; then route=<new_route>, plan=<plan_out>, reimport=False, draw=True. Returns a short
+    problem; then route=<new_route>, plan=<plan_out>, reimport=False, draw=True. Refreshing a
+    route whose from-to list changed (connectors not moved; routing_status(route, from_to)
+    reports it): reimport=True, draw=True in one call; it draws only when the dry run is clean,
+    and length_change compares every wire's cut length with the route before the re-import
+    (expect 0 unless the wires themselves changed). Returns a short
     summary (moves, dry run, draw, coverings, status) and timings_s: the seconds each step took
     (export_coverings, import, follow, dry_run, draw, coverings_import, status, total; also
     appended to the error of a step that fails). A draw on a large assembly can take minutes:
@@ -2930,9 +3122,18 @@ def route_follow(
         summary["timings_s"] = timer.result()
         return "COMPLETED | route_follow | " + json.dumps(summary, separators=(",", ":"))
 
+    before: dict = {}
     if reimport:
         if not from_to.strip():
             raise ToolError("route_follow: reimport needs from_to (and cable_library)")
+        if draw:
+            try:   # cut lengths before, to report what the redraw changed
+                _, st0 = _call_json("routing_status", {"route": route, "verbose": False})
+                before = {w.get("name"): w.get("cut_length_mm")
+                          for w in (st0.get("route") or {}).get("wires") or []
+                          if w.get("name") and isinstance(w.get("cut_length_mm"), (int, float))}
+            except (ToolError, CadOperationError):
+                before = {}
         tmp = coverings_path + ".new"
         with timer.step("export_coverings"):
             _, ex = _call_json("route_covering", {"route": route, "action": "export", "file_path": tmp,
@@ -3015,6 +3216,16 @@ def route_follow(
                         "errors": [{"wire": w.get("name"), "errors": w.get("errors")} for w in wires if w.get("errors")],
                         "sharp_bend_nodes": (dr.get("bends") or {}).get("sharp_bend_nodes"),
                         "max_kink_deg": max((w.get("max_kink_deg") or 0) for w in wires) if wires else None}
+    if before:
+        deltas = {w.get("name"): round(w["cut_length_mm"] - before[w.get("name")], 2) for w in wires
+                  if w.get("name") in before and isinstance(w.get("cut_length_mm"), (int, float))}
+        summary["length_change"] = {
+            "wires_compared": len(deltas),
+            "max_abs_mm": max((abs(d) for d in deltas.values()), default=0.0),
+            "over_0.1mm": {k: v for k, v in sorted(deltas.items(), key=lambda kv: _wire_sort_key(kv[0]))
+                           if abs(v) > 0.1},
+            "missing_before": sorted((w.get("name") for w in wires if w.get("name") not in before),
+                                     key=_wire_sort_key)}
     if os.path.isfile(coverings_path):
         with timer.step("coverings_import"):
             _, cv = _call_json("route_covering", {"route": route, "action": "import", "file_path": coverings_path,

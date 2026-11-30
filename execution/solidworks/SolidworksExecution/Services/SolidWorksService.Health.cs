@@ -210,6 +210,21 @@ namespace SolidworksExecution.Services
                     ["code"] = code,
                     ["meaning"] = FeatureErrors.TryGetValue(code, out var m) ? m : "code " + code,
                 };
+                // Code 1 ("unknown") says nothing: a parent feature (e.g. a route) often only
+                // relays the problem of a sub-feature, such as a sketch with dangling relations.
+                if (code <= 1 && f != null)
+                {
+                    var subs = SubFeatureDiagnostics(f, 0);
+                    if (subs.Count > 0) ij["sub_features"] = subs;
+                    // A route warning with no code: the What's Wrong text (not in the API) is
+                    // usually "from/to file for this assembly has been updated" - the from-to
+                    // list was rewritten after the import.
+                    if (isWarning && f.GetTypeName2() == "FabricatedRoute")
+                        ij["hint"] = "Usually 'from/to file for this assembly has been updated' (the from-to list changed after the import): "
+                            + "routing_status(route, from_to=<list>) shows whether the wires changed (from_to_check); refresh with "
+                            + "route_follow(route, plan, from_to, cable_library, reimport=True, draw=True) (same plan, length_change reported). "
+                            + "Otherwise read the text in SOLIDWORKS: right-click the route > What's Wrong.";
+                }
                 // A mate: which components it references (null = the reference is gone).
                 try
                 {
@@ -230,6 +245,73 @@ namespace SolidworksExecution.Services
                 items.Add(ij);
             }
             return items;
+        }
+
+        private static readonly Dictionary<int, string> SketchStatusNames = new Dictionary<int, string>
+        {
+            { 1, "unknown" }, { 2, "under_defined" }, { 3, "fully_defined" }, { 4, "over_defined" },
+            { 5, "no_solution" }, { 6, "invalid_solution" }, { 7, "autosolve_off" },
+        };
+
+        // The sub-features of a feature (up to 3 levels): name, type, their own error code and,
+        // for a sketch, its solve status and the relations that are dangling / over-defining /
+        // broken. Lists every sub-feature that has a problem; clean ones only as a count.
+        private static JArray SubFeatureDiagnostics(IFeature parent, int depth)
+        {
+            var list = new JArray();
+            if (parent == null || depth > 2) return list;
+            IFeature sub = null;
+            try { sub = parent.GetFirstSubFeature() as IFeature; } catch { }
+            int guard = 0;
+            while (sub != null && guard++ < 500)
+            {
+                var sj = new JObject { ["feature"] = sub.Name, ["type"] = sub.GetTypeName2() };
+                bool problem = false;
+                try
+                {
+                    bool w;
+                    int own = sub.GetErrorCode2(out w);
+                    if (own != 0)
+                    {
+                        problem = true;
+                        sj["severity"] = w ? "warning" : "error";
+                        sj["code"] = own;
+                        sj["meaning"] = FeatureErrors.TryGetValue(own, out var m) ? m : "code " + own;
+                    }
+                }
+                catch { }
+                try
+                {
+                    if (sub.GetSpecificFeature2() is ISketch sk)
+                    {
+                        int st = sk.GetConstrainedStatus();
+                        sj["sketch_status"] = SketchStatusNames.TryGetValue(st, out var sn) ? sn : "code " + st;
+                        if (st >= 4) problem = true;
+                        var rm = sk.RelationManager;
+                        if (rm != null)
+                        {
+                            int dangling = rm.GetRelationsCount(1);   // swDangling
+                            int over = rm.GetRelationsCount(2);       // swOverDefining
+                            int broken = rm.GetRelationsCount(6);     // swBroken
+                            if (dangling + over + broken > 0)
+                            {
+                                problem = true;
+                                sj["relations"] = new JObject
+                                {
+                                    ["dangling"] = dangling, ["over_defining"] = over, ["broken"] = broken,
+                                    ["total"] = rm.GetRelationsCount(0),
+                                };
+                            }
+                        }
+                    }
+                }
+                catch { }
+                var deeper = SubFeatureDiagnostics(sub, depth + 1);
+                if (deeper.Count > 0) { sj["sub_features"] = deeper; problem = true; }
+                if (problem) list.Add(sj);
+                try { sub = sub.GetNextSubFeature() as IFeature; } catch { sub = null; }
+            }
+            return list;
         }
 
         private static string SafePath(IModelDoc2 d)

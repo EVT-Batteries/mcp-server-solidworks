@@ -467,6 +467,19 @@ Results are in `$r.cadState.features` (often one JSON string).
   calls `ResolveForGeometry` (by `ComponentIdChain`) before setting `ReferencedConfiguration` when
   target suppression is not suppressed/lightweight, reporting `auto_resolved` and
   `resolved_from_lightweight`.
+- **Warnings with code 1 (2026-11-30)**: What's Wrong and `IFeature.GetErrorCode2` give code 1
+  ("unknown") for a route (`FabricatedRoute`) warning; the reason is only in the What's Wrong
+  dialog, which `RunCommand(809)` did not open for a warnings-only document. `check_rebuild`
+  lists the sub-features of such an item (`GetFirstSubFeature` / `GetNextSubFeature`, sketch
+  status and relation counts) and gives a route hint; the usual cause is a from-to file rewritten
+  after the import (no API re-import: replace-import and redraw). `routing_status(from_to=...)`
+  compares the list with the route's `<route file>-fromToList.xml` (the import's copy; its
+  modification time stands in for the import date, the real source path and date sit inside
+  the route assembly), and `route_follow(reimport=True, draw=True)` refreshes in one call.
+- **Deleting components (2026-11-30)**: `IComponent2.Select4(append, null, false)` for each, then
+  `IModelDocExtension.DeleteSelection2(0)`; works on suppressed components, deletes their mates,
+  removes them from every configuration. Only components of the active assembly itself (a nested
+  one belongs to its sub-assembly document).
 
 ## Committing
 

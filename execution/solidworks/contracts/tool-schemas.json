@@ -525,6 +525,18 @@
   },
   "output": "→ see execution-response.json — CadState.Features holds a single JSON string {assembly, configuration, changes:[{component, before, result, reason?, auto_resolved?, visible_set?, referenced_configuration?, configuration_error?}], components:[status as component_status, mates included unless include_mates=false], resolved_from_lightweight?, all_ok, note}."
  },
+ "delete_components": {
+  "description": "Deletes component instances held directly by the active assembly (IComponent2.Select4 + IModelDocExtension.DeleteSelection2(0)): gone from every configuration, their mates deleted with them; nested components are refused (open their sub-assembly). All names are resolved before anything changes. Rebuilds (EditRebuild3), never saves, never deletes files. Increments state_version (dry_run: does NOT).",
+  "input": {
+   "operation_id": "string (required, unique idempotency key)",
+   "state_version": "integer (required, must match current execution state)",
+   "params": {
+    "components": "string or array (required - JSON list of component names or instance paths of the active assembly's own components)",
+    "dry_run": "boolean (optional, default false - only report what would be deleted)"
+   }
+  },
+  "output": "→ see execution-response.json — CadState.Features holds a single JSON string {assembly, dry_run, components:[{component, file, suppression, mates}], selected?, deleted?, still_present?, error?, files, files_still_used?, note}."
+ },
  "manage_configurations": {
   "description": "Lists, adds (IModelDoc2.AddConfiguration3, swConfigOption_DontActivate when activate=false), activates (ShowConfiguration2), renames (IConfiguration.Name), deletes (DeleteConfiguration2) or sets properties (Description, SuppressNewComponentModels) of the configurations of the active document. 'list' does NOT increment state_version; the other actions do. Never saves.",
   "input": {
@@ -1021,7 +1033,8 @@
     "csv_note": "string (optional, ADAPTER-SIDE - a '# ' comment first line for the CSV)",
     "check_stubs": "boolean (optional, default false here, true from the adapter when route is given — route.stub_check: the connection points the wires use, offset_mm from the route sketch, detached ones)",
     "stub_tolerance_mm": "number (optional, default 0.05 — offset above which a stub counts as detached)",
-    "compact": "boolean (optional, default false; ADAPTER-SIDE (applied by the adapter to the execution server's result): wires with problems only, segments / stubs as counts)"
+    "compact": "boolean (optional, default false; ADAPTER-SIDE (applied by the adapter to the execution server's result): wires with problems only, segments / stubs as counts)",
+    "from_to": "string (optional; ADAPTER-SIDE: the from-to .xlsx to compare with the route's <route file>-fromToList.xml (wire by wire: spec, from / to ref, part, pin, colour) and its file date; adds from_to_check {in_sync, added, removed, changed, newer_than_import, action})"
    }
   },
   "output": "-> see execution-response.json - Features[0] = JSON {routing:{addin_object, file_locations, from_to_headers}, document, routing_points?, routing_component?, route_manager?, is_route_assembly?, edit_target?, route_assemblies?, connectors?:[{component, reference?, connection_points[{name, pin, location_mm, direction, stub_mm, stub_end_mm}]}], route?:{component, wires[{name, from, to, cut_length_mm, segments, errors?, wire_name, color, diameter_mm, max_kink_deg, min_arc_radius_mm?, sharp_bends?[{at_mm, kink_deg, where}], termination?{from, to}, total_cut_length_mm?}], bends:{max_kink_deg_allowed, sharp_bend_nodes, sharp_bends[{at_mm, kink_deg, where, wires}], note}, terminations?, terminations_missing?, cables_count, segments[{id, sketch_segments, length_mm, bend_radius_mm, bundle_diameter_mm}]}}"
