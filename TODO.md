@@ -164,5 +164,29 @@ Most useful first:
    assembly per call).
 9. **Configuration-aware status.** Report a component's suppression in every configuration of
    its parent at once, and set it for several configurations in one call.
-10. **Upstream.** The tools are generic (no project, company or user names in the code). Consider proposing them to
+10. **`route_follow`: check the plan before the import.** A plan error (a path whose `bend_radii`
+    count is not its corner count, a missing path name) is found only in the dry run, after the
+    re-import has already replaced the route. Validate the plan's shape first and fail without
+    touching the model.
+11. **`route_follow`: stop before the draw when a free end moved unexpectedly.** `moves` is
+    reported after the draw. A connector that sits at another place than the plan expects (for
+    example a fixed component whose position reverted in one configuration) then costs a whole
+    draw. Add `max_follow_move` (m): when a followed end moves further, return the moves and
+    draw nothing unless the caller confirms.
+12. **Re-import without save prompts.** `import_from_to(replaces=...)` closes the replaced route
+    assembly; when that document is modified SOLIDWORKS raises "Save changes?", "Save Modified
+    Documents" and "Keep / Discard changes in assembly" one after the other and the call waits
+    with no error. Close the replaced documents without saving (clear their save flag, close
+    with the silent option) so no dialog opens, and report when a dialog blocked a call (list the
+    process's open dialog windows on a timeout).
+13. **`route_covering(action='export')`: say why a list is empty.** A route whose wires lost
+    their segment paths (stubs detached after a connector moved) exports `coverings: []` with no
+    warning, and the later import fails on the empty file. Report `wires_without_path` and
+    refuse to overwrite an existing export with an empty one.
+14. **Smaller results, explicit document.** `check_path_clearance`: apply `limit` to
+    `ignored_hits` too, or group them per component (a probe along a route being replaced lists
+    one hit per touched segment). `route_follow` / `start_job`: take the document title to act
+    on and activate it, instead of the document that happens to be in front when the job starts
+    (a user switching windows sent a job to another assembly).
+15. **Upstream.** The tools are generic (no project, company or user names in the code). Consider proposing them to
    `eyfel/mcp-server-solidworks` (AGPL-3.0; upstream also asks for a CLA).
