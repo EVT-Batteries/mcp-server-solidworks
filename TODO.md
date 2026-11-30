@@ -3,7 +3,8 @@
 This fork adds tools for routed geometry (cables, wire
 bundles, tubes), measurement and assembly health to upstream SolidPilot. They were built and
 tested against SolidWorks 2026 SP2 (34.2.1) between 2026-11-09 and 2026-11-10. Development rules,
-build steps and API lessons: [`.agents/skills/solidpilot-mcp-development/SKILL.md`](.agents/skills/solidpilot-mcp-development/SKILL.md).
+build steps and API lessons: [`.agents/skills/solidpilot-mcp-development/SKILL.md`](.agents/skills/solidpilot-mcp-development/SKILL.md)
+and its `references/` (`build-and-test.md`, `api-lessons-*.md`).
 
 ## Added
 
@@ -48,19 +49,28 @@ Changes to upstream tools:
   budget and says SolidWorks may still finish the call; a lost connection says so. Assembly-wide
   tools wait `LONG_HTTP_TIMEOUT` (900 s default, `.env`) instead of `HTTP_TIMEOUT` (30 s).
   Covered by `adapters/claude/tests/test_error_passing.py`.
+- `route_follow` checks the plan's shape before any model call (every path named and unique,
+  2+ points of 3 numbers, `bend_radii` count = corners, `lead_points` keys naming plan paths) and
+  fails with every error listed and nothing changed.
+- `route_covering(action='export')` writes a side file and replaces `file_path` only with a
+  non-empty list; an empty export keeps the existing file (`file_kept`) and reports
+  `wires_without_path` (wires with no route segment) and a warning.
+- `check_path_clearance` applies `limit` to `ignored_hits` too (`ignored_hits_count`,
+  `ignored_hits_truncated`, `ignored_hits_by_component` when cut).
 
 Each tool is registered in the contract (`tool-schemas.json`), the adapter and the README, and the
-adapter tests pass (81 tools, 43 offline tests).
+adapter tests pass (81 tools, 75 offline tests, among them `tests/test_plan_tools.py`: fillet
+tangent points and expected length, plan check, covering export guard, `ignored_hits` cap).
 
 ## Known limits
 
-- **No automated tests for the new CAD tools.** They were verified against live SolidWorks only:
+- **Few automated tests for the new CAD tools.** They were verified against live SolidWorks only:
   sweep volumes equal to pi * r^2 * L, solved route lengths equal to the expected ones,
   `check_rebuild` clean after the changes; `check_interference` on two plugs overlapping by
   3.24 mm (888 mm3 found) and a 32.4 mm gap (measured); `add_mate` on two fixed plugs (error 5,
   mate deleted, assembly clean); `import_step` on a part STEP and an assembly STEP; a scratch
-  assembly opened lightweight (faces, interference, rebuild and measure paths). Only the error
-  passing has offline tests.
+  assembly opened lightweight (faces, interference, rebuild and measure paths). Offline tests cover the error
+  passing and the adapter-side logic (fillet math twin, plan check, export guard).
 - **Fixed-coordinate routes.** A route is drawn from fixed coordinates; it is not linked to the
   parts it connects. When a part moves, the route has to be redrawn with `create_3d_path`.
 - **Slow face queries on large parts.** `analyze_model(faces)` and `analyze_assembly(faces)`
@@ -142,9 +152,9 @@ Most useful first:
 3. **Route by named points.** Feed `create_3d_path` named points (a connection-point table), or
    anchor routes to sketch points or reference points on the connector components, so that
    moving a part updates its routes without redrawing.
-4. **Tests.** Offline tests for the fillet geometry in `create_3d_path` (the tangent points and
-   the expected length are pure math) and for the response shapes of the new tools, in the
-   existing contract test suite.
+4. **Tests of the C# tools.** The fillet math is tested offline on its Python twin
+   (`corridor.py`); `create_3d_path`'s own C# fillet and the response shapes of the C# tools still
+   have live checks only (a C# unit test project or recorded responses).
 5. **Lengths per instance.** `measure_curves` could report the sum along a chain of bundles
    (connector to connector), so wire lengths come out directly.
 5b. **Target length / service loop in `create_3d_path`.** A `target_length` option that inserts
@@ -164,10 +174,6 @@ Most useful first:
    assembly per call).
 9. **Configuration-aware status.** Report a component's suppression in every configuration of
    its parent at once, and set it for several configurations in one call.
-10. **`route_follow`: check the plan before the import.** A plan error (a path whose `bend_radii`
-    count is not its corner count, a missing path name) is found only in the dry run, after the
-    re-import has already replaced the route. Validate the plan's shape first and fail without
-    touching the model.
 11. **`route_follow`: stop before the draw when a free end moved unexpectedly.** `moves` is
     reported after the draw. A connector that sits at another place than the plan expects (for
     example a fixed component whose position reverted in one configuration) then costs a whole
@@ -179,13 +185,7 @@ Most useful first:
     with no error. Close the replaced documents without saving (clear their save flag, close
     with the silent option) so no dialog opens, and report when a dialog blocked a call (list the
     process's open dialog windows on a timeout).
-13. **`route_covering(action='export')`: say why a list is empty.** A route whose wires lost
-    their segment paths (stubs detached after a connector moved) exports `coverings: []` with no
-    warning, and the later import fails on the empty file. Report `wires_without_path` and
-    refuse to overwrite an existing export with an empty one.
-14. **Smaller results, explicit document.** `check_path_clearance`: apply `limit` to
-    `ignored_hits` too, or group them per component (a probe along a route being replaced lists
-    one hit per touched segment). `route_follow` / `start_job`: take the document title to act
+14. **Explicit document.** `route_follow` / `start_job`: take the document title to act
     on and activate it, instead of the document that happens to be in front when the job starts
     (a user switching windows sent a job to another assembly).
 15. **Upstream.** The tools are generic (no project, company or user names in the code). Consider proposing them to

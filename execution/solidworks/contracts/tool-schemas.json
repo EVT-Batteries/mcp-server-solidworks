@@ -994,7 +994,7 @@
     "ignore": "string or array (optional - JSON list of name fragments to leave out of the report)",
     "include_hidden": "boolean (optional, default false)",
     "ignore_same_parent": "boolean (optional, default false)",
-    "limit": "integer (optional, default 50)",
+    "limit": "integer (optional, default 50; ADAPTER-SIDE also caps ignored_hits, largest first: ignored_hits_count, ignored_hits_truncated and ignored_hits_by_component are added when cut)",
     "keep_probe": "boolean (optional, default false - leave the probe component in the assembly)",
     "max_paths": "integer (optional, default 24 - more paths in one probe are refused by the server; the adapter splits a larger selection into batches of max_paths and merges the results)",
     "frame_component": "string (optional; ADAPTER-SIDE (applied by the adapter to the execution server's result): points / paths are in this component's frame, mapped to the active assembly first)",
@@ -1224,7 +1224,7 @@
     "compact": "boolean (optional, default false; ADAPTER-SIDE (applied by the adapter to the execution server's result): counts instead of segment / covering lists)"
    }
   },
-  "output": "-> see execution-response.json - Features[0] = JSON {route, segments[{id, length_mm, wires, added?, removed?, replaced?, has_covering, covering?{name, part_number, outer_diameter_mm, color}}] (export: no segments; file_path, exported, coverings), note, steps, warnings?; import: applied_segments, unmatched_entries[{wires, part_number}], uncovered_segments[{id, length_mm, wire_count, wires}]}"
+  "output": "-> see execution-response.json - Features[0] = JSON {route, segments[{id, length_mm, wires, added?, removed?, replaced?, has_covering, covering?{name, part_number, outer_diameter_mm, color}}] (export: no segments; file_path, exported, coverings; ADAPTER-SIDE the export goes to a side file and replaces file_path only when non-empty: an empty one adds warning, wires_without_path_count, wires_without_path[], file_kept, note_export), note, steps, warnings?; import: applied_segments, unmatched_entries[{wires, part_number}], uncovered_segments[{id, length_mm, wire_count, wires}]}"
  },
  "route_guidelines": {
   "description": "Active assembly: edits a route and converts its guidelines into route geometry (IAutoRoute.ShowGuidelines, SelectGuidelines, ConvertGuidelinesToRoute), optionally exits. Increments state_version.",
@@ -1293,7 +1293,7 @@
     "max_kink_deg": "number (optional, default 15)"
    }
   },
-  "output": "COMPLETED | route_follow | {route, import?, candidates, moves, dry_run, drawn?, coverings?, status?, csv?, timings_s {export_coverings?, import?, follow, dry_run, draw?, coverings_import?, status?, total}}"
+  "output": "COMPLETED | route_follow | (a malformed plan fails first, before any model call: path without name, bend_radii count != points - 2, bad points, lead_points key naming no path) {route, import?, candidates, moves, dry_run, drawn?, coverings?, status?, csv?, timings_s {export_coverings?, import?, follow, dry_run, draw?, coverings_import?, status?, total}}"
  },
  "plan_probe_sizes": {
   "description": "ADAPTER-SIDE (routing_status check_stubs, route_path fan_out dry run; read-only): walks every from-to wire of the route through the plan's path tree (nodes = path ends within snap_mm; a wire end enters at its connector's fan join, else its stub end), counts the wires per path and sizes each path by covering_rule (largest min_wires <= count; no match: the single wire's OD or 1.15*sqrt(sum OD^2)); writes probe_out for check_path_clearance(paths_file).",

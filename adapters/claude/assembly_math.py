@@ -684,6 +684,108 @@ def size_paths_by_wire_sets(
     }
 
 
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def validate_plan(plan, lead_points: dict | None = None) -> list[str]:
+    """Shape errors of a route plan {fan_out?, paths: [{name, points, bend_radii | bend_radius}]}
+    and of lead_points keys ("<path>.start" | "<path>.end"); [] when it is well formed. Pure: it
+    looks at the plan only, never at the model."""
+    errors: list[str] = []
+    if not isinstance(plan, dict):
+        return ["plan is not a JSON object"]
+    paths = plan.get("paths")
+    if not isinstance(paths, list) or not paths:
+        return ["plan has no paths list"]
+    fan_out = plan.get("fan_out")
+    if fan_out is not None and not (
+        isinstance(fan_out, list) and all(isinstance(f, dict) for f in fan_out)
+    ):
+        errors.append("fan_out is not a list of objects")
+    seen: set[str] = set()
+    for i, p in enumerate(paths):
+        if not isinstance(p, dict):
+            errors.append(f"paths[{i}] is not an object")
+            continue
+        name = p.get("name")
+        label = (
+            f"path '{name}'"
+            if isinstance(name, str) and name.strip()
+            else f"paths[{i}]"
+        )
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"paths[{i}] has no name")
+        elif name in seen:
+            errors.append(f"duplicate path name '{name}'")
+        else:
+            seen.add(name)
+        pts = p.get("points")
+        if not isinstance(pts, list) or len(pts) < 2:
+            errors.append(f"{label}: points needs at least 2 points")
+            continue
+        if not all(
+            isinstance(q, (list, tuple)) and len(q) == 3 and all(_is_num(v) for v in q)
+            for q in pts
+        ):
+            errors.append(
+                f"{label}: every point must be three finite numbers [x, y, z]"
+            )
+            continue
+        radii = p.get("bend_radii")
+        if radii not in (None, []):
+            if not isinstance(radii, list) or not all(
+                _is_num(r) and r >= 0 for r in radii
+            ):
+                errors.append(f"{label}: bend_radii must be a list of numbers >= 0")
+            elif len(radii) != len(pts) - 2:
+                errors.append(
+                    f"{label}: bend_radii has {len(radii)} values but the path has "
+                    f"{len(pts) - 2} corners (points - 2)"
+                )
+        br = p.get("bend_radius")
+        if br is not None and not (_is_num(br) and br >= 0):
+            errors.append(f"{label}: bend_radius must be a number >= 0")
+    for key in lead_points or {}:
+        path_name, _, end = str(key).rpartition(".")
+        if end not in ("start", "end") or path_name not in seen:
+            errors.append(
+                f"lead_points key '{key}' names no '<path>.start' / '<path>.end' of the plan"
+            )
+    return errors
+
+
+def wires_without_path(wires: list) -> list[str] | None:
+    """Names of the routing_status wires that run through no route segment (stubs detached, no
+    path). None when no wire carries a `segments` field at all (nothing can be concluded)."""
+    if not any(isinstance(w, dict) and "segments" in w for w in wires):
+        return None
+    return [
+        str(w.get("name"))
+        for w in wires
+        if isinstance(w, dict) and not w.get("segments")
+    ]
+
+
+def limit_ignored_hits(pl: dict, limit: int) -> None:
+    """Keep a check_path_clearance payload small (in place): `ignored_hits` beyond `limit` (largest
+    volume first) are dropped, `ignored_hits_count` gives the full count and, when cut,
+    `ignored_hits_by_component` groups all of them per component set (count, total and max volume)."""
+    hits = pl.get("ignored_hits")
+    if not isinstance(hits, list):
+        return
+    pl["ignored_hits_count"] = len(hits)
+    if len(hits) <= limit:
+        return
+    pl["ignored_hits_by_component"] = group_interferences(
+        [h for h in hits if isinstance(h, dict)], limit
+    )
+    pl["ignored_hits"] = sorted(
+        hits, key=lambda h: -float((h or {}).get("volume_mm3") or 0)
+    )[:limit]
+    pl["ignored_hits_truncated"] = True
+
+
 def batches(items: list, size: int) -> list:
     """items cut into consecutive lists of at most `size` (at least one list)."""
     size = max(1, int(size))
@@ -748,9 +850,8 @@ def merge_clearance_results(results: list, names: list, limit: int) -> dict:
         hits, key=lambda h: -float(h.get("volume_mm3") or 0)
     )[:limit]
     if ignored_hits:
-        merged["ignored_hits"] = sorted(
-            ignored_hits, key=lambda h: -float(h.get("volume_mm3") or 0)
-        )[:limit]
+        merged["ignored_hits"] = ignored_hits
+        limit_ignored_hits(merged, limit)
     if any("clearance_violations" in pl for _, pl in results):
         merged["clearance_violations"] = violations
     if ignored_viol:

@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated, Literal, Optional
 from pydantic import Field
 from mcp.server import MCPServer
@@ -2901,6 +2902,9 @@ def check_path_clearance(
     ({name, points, bend_radii | bend_radius, diameter?}; a path without diameter takes
     `diameter`). names: JSON list of path names to probe only those (paths_file or paths).
     Interferences, ignored hits and unswept paths carry path_name when the paths have names.
+    `limit` also caps ignored_hits (largest first): ignored_hits_count is the full count, and
+    when cut ignored_hits_truncated is true and ignored_hits_by_component groups every ignored
+    hit per component set (count, total_mm3, max_mm3).
     frame_component: the points are in THIS component's coordinates (an instance path of the
     active assembly, e.g. a sub-assembly holding a route: route plans are in its frame); they are
     mapped to the active assembly before the check (result frame_component, frame_transform).
@@ -2959,17 +2963,19 @@ def check_path_clearance(
     frame_note = (f" | frame_component={frame_component} | frame_transform={json.dumps(t)}"
                   if frame_component.strip() else "")
     if plist is None:
-        return _call("check_path_clearance", params) + frame_note
+        raw, pl = _call_json("check_path_clearance", params)
+        am.limit_ignored_hits(pl, limit)
+        return _text_with(raw, pl) + frame_note
     path_names = [p.get("name") for p in plist]
     named = any(n is not None for n in path_names)
     server_paths = [{k: v for k, v in p.items() if k != "name"} for p in plist]
     groups = am.batches(server_paths, max_paths)
     if len(groups) == 1:
         params["paths"] = json.dumps(groups[0])
-        if not named:
-            return _call("check_path_clearance", params) + frame_note
         raw, pl = _call_json("check_path_clearance", params)
-        am.label_hits(pl, 0, path_names)
+        if named:
+            am.label_hits(pl, 0, path_names)
+        am.limit_ignored_hits(pl, limit)
         return _text_with(raw, pl) + frame_note
     results, raw, start = [], None, 0
     for group in groups:
@@ -3094,6 +3100,9 @@ def route_follow(
     4. draw=True and the dry run clean: draw it, re-apply the coverings, routing_status (wires,
        errors, max kink, detached stubs); status_path: the full status JSON; csv_path /
        compare_to / csv_note: the wire table as routing_status writes it.
+    The plan's shape is checked first (every path named, unique, 2+ points of 3 numbers,
+    bend_radii count = corners = points - 2, lead_points keys naming plan paths): a malformed plan
+    fails before anything in the model is touched.
     Usual loop: reimport=True, draw=False; fix plan_out by hand where the summary shows a
     problem; then route=<new_route>, plan=<plan_out>, reimport=False, draw=True. Refreshing a
     route whose from-to list changed (connectors not moved; routing_status(route, from_to)
@@ -3112,6 +3121,11 @@ def route_follow(
         raise ToolError(f"route_follow: {exc}") from exc
     if not isinstance(plan_obj, dict) or not plan_obj.get("paths"):
         raise ToolError("route_follow: plan needs {paths: [...]} (and fan_out if the route has fans)")
+    plan_errors = am.validate_plan(plan_obj, leads)
+    if plan_errors:   # before any model call: a bad plan must not cost a re-import
+        raise ToolError("route_follow: plan is malformed, nothing was changed: "
+                        + "; ".join(plan_errors[:12])
+                        + (f"; ... {len(plan_errors) - 12} more" if len(plan_errors) > 12 else ""))
     base = _plan_base(plan, route, "solidpilot_route_follow")
     coverings_path = coverings_path.strip() or base + ".coverings.json"
     plan_out = plan_out.strip() or base.removesuffix(".followed") + ".followed.json"
@@ -3554,6 +3568,43 @@ def route_drawing(
         "drawing_template": drawing_template, "circuit_summary_template": circuit_summary_template})
 
 
+def _route_covering_export(route: str, params: dict, file_path: str, compact: bool) -> str:
+    """route_covering(action='export'): the server writes to a side file first; the real file is
+    replaced only by a non-empty list. Reports wires_without_path (routing_status wires that run
+    through no route segment), the usual reason of an empty list."""
+    target = Path(file_path)
+    tmp = target.with_name(target.name + ".new")
+    raw, pl = _call_json("route_covering", {**params, "file_path": str(tmp)})
+    n = int(pl.get("exported") or 0)
+    if n == 0:
+        pl["warning"] = "no covering found: the route has no covered segment"
+        try:
+            _, st = _call_json("routing_status", {"route": route, "verbose": False})
+            lost = am.wires_without_path((st.get("route") or {}).get("wires") or [])
+        except (ToolError, CadOperationError):
+            lost = None
+        if lost is not None:
+            pl["wires_without_path_count"] = len(lost)
+            pl["wires_without_path"] = lost[:60]
+            if lost:
+                pl["warning"] = (f"{len(lost)} wire(s) run through no route segment (stubs detached "
+                                 "after a connector moved?): their coverings cannot be exported")
+        if target.is_file():
+            tmp.unlink(missing_ok=True)
+            pl["file_kept"] = True
+            pl["file_path"] = str(target)
+            pl["note_export"] = "export is empty: the existing file was NOT overwritten"
+        else:
+            tmp.replace(target)
+            pl["note_export"] = "export is empty: written, but an import of it will fail"
+    else:
+        tmp.replace(target)
+        pl["file_path"] = str(target)
+    if compact and isinstance(pl.get("coverings"), list):
+        pl["coverings_count"] = len(pl.pop("coverings"))
+    return _text_with(raw, pl)
+
+
 @mcp.tool(structured_output=False)
 def route_covering(
     route: str,
@@ -3591,6 +3642,9 @@ def route_covering(
     with the same wire set and reports applied_segments, unmatched_entries (wire sets the new
     route no longer has) and uncovered_segments (2+ wires, no covering: new wire sets to cover
     with 'add').
+    export writes a side file first and replaces file_path only with a non-empty list: an empty
+    result keeps the existing file (file_kept) and reports wires_without_path (wires that run
+    through no route segment, e.g. stubs detached after a connector moved) and a warning.
     compact=True: counts instead of lists (export: coverings_count; add / remove / import: the
     segment lists as counts, unmatched_entries and uncovered_segments kept: they need action)."""
     params = {"route": route, "action": action, "min_wires": min_wires, "name": name,
@@ -3603,6 +3657,8 @@ def route_covering(
         params["wires"] = wires
     if color.strip():
         params["color"] = json.loads(color)
+    if action == "export" and file_path.strip():
+        return _route_covering_export(route, params, file_path, compact)
     if not compact or action == "list":
         return _call("route_covering", params)
     raw, pl = _call_json("route_covering", params)
