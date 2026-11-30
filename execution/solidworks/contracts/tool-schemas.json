@@ -298,17 +298,20 @@
   "input": {
    "params": {}
   },
-  "output": "{ status, comAttached, swLaunched, activeDocument, swVersion, stateVersion } (or comAttached=false + launchError/ensureError on failure; ensureError also carries solidworksProcessCount when the attach failed while a process was running)"
+  "output": "{ status, comAttached, swLaunched, activeDocument, swVersion, stateVersion, attachedPid (the SolidWorks process the tools drive), instanceWarning? (several SolidWorks processes run), attachNote? } (or comAttached=false + launchError/ensureError on failure; ensureError also carries solidworksProcessCount when the attach failed while a process was running)"
  },
  "start_job": {
   "description": "ADAPTER-SIDE (never sent to the execution server as such): runs another tool of the adapter in a background thread and returns a job id at once; the tool's own calls go to the execution server with JOB_HTTP_TIMEOUT (default 14400 s) instead of LONG_HTTP_TIMEOUT. Jobs live in the adapter process.",
   "input": {
    "params": {
     "tool": "string (required - the tool's name, e.g. route_path)",
-    "args": "string (optional, default '{}' - JSON object of the tool's arguments as it takes them)"
+    "args": "string (optional, default '{}' - JSON object of the tool's arguments as it takes them)",
+    "document": "string (optional - title or file path of an OPEN document activated before the job starts; fails, starting nothing, when not open)",
+    "auto_answer": "string (optional, default '[]' - JSON [{contains, button, max?=1}]: a watcher thread clicks `button` (exact caption) in the one SOLIDWORKS dialog containing `contains`, at most max times per rule, while the job runs; Windows API only, never on an ambiguous match)",
+    "watch_every_s": "number (optional, default 3, 0..60 - watcher poll interval in seconds)"
    }
   },
-  "output": "STARTED | job_id=<id> | tool=<name> (| WARNING jobs still running: ...)"
+  "output": "STARTED | job_id=<id> | tool=<name> (| document=<title>) (| auto_answer=<n> rule(s)) (| WARNING jobs still running: ...)"
  },
  "job_status": {
   "description": "ADAPTER-SIDE: the status of a start_job job (or every job when job_id is empty), optionally waiting up to wait_s for it to finish. Never calls SolidWorks.",
@@ -318,7 +321,30 @@
     "wait_s": "number (optional, default 0, max 600 - seconds to wait for the job to finish)"
    }
   },
-  "output": "RUNNING | DONE (with the tool's result text) | FAILED (raised, with the tool's error); empty job_id: one line per job"
+  "output": "RUNNING | DONE (with the tool's result text) | FAILED (raised, with the tool's error); with auto_answer also answered=[{t_s, contains, button, dialog, dialog_closed, click_returned}] and, while running, waiting_on_dialog (open dialogs with buttons no rule answered), watch_error?; empty job_id: one line per job"
+ },
+ "sw_activity": {
+  "description": "ADAPTER-SIDE (Win32, never calls the execution server, answers while a SolidWorks call runs): per SOLIDWORKS process the main window title, ui_responding (WM_NULL within 2 s), CPU over cpu_window_s, uptime and the open dialogs (title, static text, buttons, options); optional PrintWindow grab of the main window (may show an old frame while the UI thread is blocked).",
+  "input": {
+   "params": {
+    "cpu_window_s": "number (optional, default 1, 0..60 - CPU sampling window in seconds; 0 = no CPU reading)",
+    "dialogs": "boolean (optional, default true - list open dialogs)",
+    "grab_path": "string (optional, default '' - .png or .bmp path for a grab of the main window)",
+    "pid": "integer (optional, default 0 = every SLDWORKS.exe)"
+   }
+  },
+  "output": "One line per process (pid, title, ui_responding, cpu %, core-%, uptime, dialog count), one line per dialog (title, class, text, buttons, options), the grab line (path, size, blank / stale notes) and WARNING lines"
+ },
+ "answer_dialog": {
+  "description": "ADAPTER-SIDE (Win32, never calls the execution server): clicks the button with the exact caption `button` in the one open SOLIDWORKS dialog whose title, text or button captions contain `contains`. Never clicks on no match or an ambiguous match.",
+  "input": {
+   "params": {
+    "contains": "string (required - case-insensitive substring of the dialog title, static text or button captions joined with '|')",
+    "button": "string (required - exact button caption, '&' mnemonics ignored, case-sensitive)",
+    "pid": "integer (optional, default 0 = every SLDWORKS.exe)"
+   }
+  },
+  "output": "CLICKED '<button>' in '<dialog>' (pid, dialog_closed, click_returned, dialogs still open) | NOT CLICKED (reason no_dialog / no_button / ambiguous_dialog / ambiguous_button / button_disabled / dialog_changed, detail, open dialogs)"
  },
  "export_document": {
   "description": "Exports the active SolidWorks document to a file without closing it. DWG/DXF require an active drawing document. PDF uses SolidWorks PDF export options. state_version is NOT incremented (no CAD state change).",
@@ -906,12 +932,12 @@
     "x": "number (optional, default 0 - insertion point, meters)",
     "y": "number (optional, default 0)",
     "z": "number (optional, default 0)",
-    "config": "string (optional - referenced configuration name)",
+    "config": "string (optional - referenced configuration of the new instance: checked against the file's configurations (CONFIGURATION_NOT_FOUND, nothing inserted, when it has none of that name), set with IComponent2.ReferencedConfiguration after the insert and read back after the rebuild)",
     "fixed": "boolean (optional - when present the occurrence is explicitly fixed/unfixed)",
     "transform_json": "string (optional - JSON array of 13 numbers: 3x3 rotation row-major + translation xyz (meters) + scale; applied via IMathUtility.CreateTransform after insert)"
    }
   },
-  "output": "-> see execution-response.json - Features = [Name2, 'fixed=...', 'transform=[...]']"
+  "output": "-> see execution-response.json - Features = [Name2, 'fixed=...', 'transform=[...]', 'applied_configuration=<the configuration the instance references>', 'configuration_warning=...'? (config given but not applied)]"
  },
  "add_mate": {
   "description": "Add a mate between two entities in the ACTIVE assembly (AddMate5). Entity selection is INDEX-FIRST (KNOWN-LIMITATIONS #6): each side = (component Name2, kind face|edge, index from analyze_assembly(faces|edges, component)); the entity object is selected directly (IEntity.Select4, mark 1) - no coordinate/name picks. value: METERS for distance, DEGREES for angle (C4 tool boundary). After the mate: EditRebuild3 + response carries the mate feature name and BOTH sides' component transforms (the per-mate stop check). ErrorStatus 1 = success (swAddMateError_e, observed live). Bumps state_version. Failure handling: What's Wrong is compared before and after the mate; when AddMate5 reports an error (e.g. 5 = over-defined) or the rebuild shows new problems, the new mate is deleted, the assembly rebuilt and the call FAILS with MATE_OVER_DEFINED / ADD_MATE_ERROR / MATE_REBUILD_ERROR (state_version unchanged), unless keep_on_error. Lightweight components are resolved first.",
@@ -999,10 +1025,14 @@
     "max_paths": "integer (optional, default 24 - more paths in one probe are refused by the server; the adapter splits a larger selection into batches of max_paths and merges the results)",
     "frame_component": "string (optional; ADAPTER-SIDE (applied by the adapter to the execution server's result): points / paths are in this component's frame, mapped to the active assembly first)",
     "paths_file": "string (optional; ADAPTER-SIDE: a JSON file whose paths are probed instead of points / paths - plan_probe_sizes probe_out or a route_path plan; paths without diameter take diameter; sent to the server as paths)",
-    "names": "string (optional; ADAPTER-SIDE: JSON list of path names - probe only those paths of paths_file / paths)"
+    "names": "string (optional; ADAPTER-SIDE: JSON list of path names - probe only those paths of paths_file / paths)",
+    "grid_file": "string (optional; ADAPTER-SIDE: a saved occupancy_grid JSON (out_path / find_corridor save_grid): probe offline with grid_probe, no SOLIDWORKS call (frame_component: one read-only transform read); clearance is the margin; keep_probe / ignore refused)",
+    "ignore_ends_mm": "number (optional, default 0; grid mode - skip samples within this distance of each FREE path end; junction ends shared with another path stay checked)",
+    "step_mm": "number (optional, default 0.5; grid mode - sampling step along the filleted path)",
+    "frame_transform": "string (optional; grid mode - JSON 13-number transform or 4x4 mapping the points into the grid's frame; or frame_component)"
    }
   },
-  "output": "→ see execution-response.json — Features[0] = JSON {assembly, paths, path_length_mm[], neighbours_checked, interference_count, interferences:[{component, volume_mm3, box_mm, path?, leg, leg_points, at_mm_along_path, near_corner?}], clearance_mm?, clearance_violations?, nearest_mm?, nearest?, ignored?, path_warnings?, unswept_paths?:[{path, error}], warning?, clear, probe_component?, note?, cleanup} ignored / ignored_hits / ignored_violations: hits of ignored components, located on the path like the others but left out of `clear`."
+  "output": "→ see execution-response.json — Features[0] = JSON {assembly, paths, path_length_mm[], neighbours_checked, interference_count, interferences:[{component, volume_mm3, box_mm, path?, leg, leg_points, at_mm_along_path, near_corner?}], clearance_mm?, clearance_violations?, nearest_mm?, nearest?, ignored?, path_warnings?, unswept_paths?:[{path, error}], warning?, clear, probe_component?, note?, cleanup} ignored / ignored_hits / ignored_violations: hits of ignored components, located on the path like the others but left out of `clear`. Grid mode (grid_file): COMPLETED | check_path_clearance(grid) | {grid {frame, dims, resolution_mm, origin_mm}, paths [{name, diameter_mm, margin_mm, path_length_mm (filleted), clear, samples_checked, min_clearance_mm, min_clearance_at {at_mm_along_path (along the filleted curve), leg, point_mm, near_corner?} | min_clearance_at_least, hits [{kind clash|margin, leg, at_mm_along_path, from_mm, to_mm, near_corner?, clearance_mm, point_mm, point_path_mm?}], hits_count, hits_truncated?, outside_grid, error?}], summary {paths, clear_count, worst, hits_total, outside_grid_paths}, warnings, frame_transform?, grid_file, frame_component?, clear}"
  },
  "import_step": {
   "description": "Imports a neutral file (STEP / IGES / Parasolid / SAT) through open_document's staged import, saves the import as a .SLDPRT (IModelDocExtension.SaveAs3; an assembly import becomes a multi-body part), closes the import document (ISldWorks.CloseDoc) and reopens the saved part (OpenDoc6) as the active document, so part queries work on it. Refuses to overwrite an existing part unless overwrite. Increments state_version.",
@@ -1034,10 +1064,14 @@
     "check_stubs": "boolean (optional, default false here, true from the adapter when route is given — route.stub_check: the connection points the wires use, offset_mm from the route sketch, detached ones)",
     "stub_tolerance_mm": "number (optional, default 0.05 — offset above which a stub counts as detached)",
     "compact": "boolean (optional, default false; ADAPTER-SIDE (applied by the adapter to the execution server's result): wires with problems only, segments / stubs as counts)",
-    "from_to": "string (optional; ADAPTER-SIDE: the from-to .xlsx to compare with the route's <route file>-fromToList.xml (wire by wire: spec, from / to ref, part, pin, colour) and its file date; adds from_to_check {in_sync, added, removed, changed, newer_than_import, action})"
+    "from_to": "string (optional; ADAPTER-SIDE: the from-to .xlsx to compare with the route's <route file>-fromToList.xml (wire by wire: spec, from / to ref, part, pin, colour) and its file date; adds from_to_check {in_sync, added, removed, changed, newer_than_import, action})",
+    "terminations_table": "string (optional; ADAPTER-SIDE, needs route: CSV of allowances per housing / part number (Housing | Part_number | Part | Key, Allowance_mm, Strip_mm; other columns only when named in terminations_columns keep), resolved into terminations (explicit terminations entries win))",
+    "terminations_map": "string (optional, default 'auto' with terminations_table - JSON {REF | REF.pin: row key | 'auto'} or 'auto': matched by part file name, configuration, then instance name; auto costs one routing_status + one component_status read)",
+    "terminations_columns": "string (optional - JSON {key, allowance, strip, keep: [columns] | \"all\"} column names of the table; default keep none)",
+    "terminations_default": "string (optional - allowance_mm or a row key for '*')"
    }
   },
-  "output": "-> see execution-response.json - Features[0] = JSON {routing:{addin_object, file_locations, from_to_headers}, document, routing_points?, routing_component?, route_manager?, is_route_assembly?, edit_target?, route_assemblies?, connectors?:[{component, reference?, connection_points[{name, pin, location_mm, direction, stub_mm, stub_end_mm}]}], route?:{component, wires[{name, from, to, cut_length_mm, segments, errors?, wire_name, color, diameter_mm, max_kink_deg, min_arc_radius_mm?, sharp_bends?[{at_mm, kink_deg, where}], termination?{from, to}, total_cut_length_mm?}], bends:{max_kink_deg_allowed, sharp_bend_nodes, sharp_bends[{at_mm, kink_deg, where, wires}], note}, terminations?, terminations_missing?, cables_count, segments[{id, sketch_segments, length_mm, bend_radius_mm, bundle_diameter_mm}]}}"
+  "output": "-> see execution-response.json - Features[0] = JSON {routing:{addin_object, file_locations, from_to_headers}, document, routing_points?, routing_component?, route_manager?, is_route_assembly?, edit_target?, route_assemblies?, connectors?:[{component, reference?, connection_points[{name, pin, location_mm, direction, stub_mm, stub_end_mm}]}], route?:{component, wires[{name, from, to, cut_length_mm, segments (always present; [] = the wire runs through no route segment), segments_error? (GetRouteSegmentIDs threw), errors?, wire_name, color, diameter_mm, max_kink_deg, min_arc_radius_mm?, sharp_bends?[{at_mm, kink_deg, where}], termination?{from, to}, total_cut_length_mm?}], bends:{max_kink_deg_allowed, sharp_bend_nodes, sharp_bends[{at_mm, kink_deg, where, wires}], note}, terminations?, terminations_missing?, cables_count, segments[{id, sketch_segments, length_mm, bend_radius_mm, bundle_diameter_mm}]}, terminations_source? {table, matched {ref: {key, how}}, unmatched [{ref, reason}]} (ADAPTER-SIDE, with terminations_table)}"
  },
  "add_routing_point": {
   "description": "Active part: a 3D sketch point, then a connection point (FeatureManager.InsertConnectionPoint, electrical, face mark 1 + point mark 1) or a route point (InsertRoutePoint), and/or the Routing component type (IRoutingComponentManager.SetComponentType + SetComponentRouteTypeToCustomProperty(electrical)). Increments state_version.",
@@ -1131,12 +1165,12 @@
     "press_ok": "integer (optional, default 3 - PmOK presses after the import)",
     "route": "string (optional - route to use when the import makes no new one)",
     "edit_route_first": "boolean (optional, default false - EditRoute on 'route' before the import)",
-    "replaces": "string (optional - route sub-assembly deleted before the import, its Harness_<n> files after)",
+    "replaces": "string (optional - route sub-assembly deleted before the import, its Harness_<n> files after; never saved: its documents are set read-only with 'don't prompt to save read-only referenced documents' on for the call, and the route document is closed with QuitDoc, so no save dialog opens)",
     "configurations": "string or array (optional - JSON list: configurations showing the new route; the first is active for the import, the route is suppressed in the others)",
     "compact": "boolean (optional, default false; ADAPTER-SIDE (applied by the adapter to the execution server's result): counts instead of wires / segments / steps)"
    }
   },
-  "output": "-> see execution-response.json - Features[0] = JSON {imported, new_route?, route?:{component, wires, cables_count, segments}, route_assemblies, steps, warnings?} With replaces: deleted_files. With configurations: suppressed_in, active_configuration."
+  "output": "-> see execution-response.json - Features[0] = JSON {imported, new_route?, route?:{component, wires, cables_count, segments}, route_assemblies, steps, warnings?} With replaces: deleted_files, closed_without_saving[{document, had_unsaved_changes}] (replaced documents no longer open). With configurations: suppressed_in, active_configuration."
  },
  "route_path": {
   "description": "Active assembly: edits a route (Route feature + IRouteManager.EditRoute, unless one is being edited), adds connection points (AddToRoute), snaps the first / last point onto the nearest existing route sketch point within snap_tolerance, checks the kink of every polyline end at its node (SOLIDWORKS flags arcs under the wire's MinBendRadius only, never a node), draws a filleted 3D polyline in the route sketch (AddToDB), merges points within merge_tolerance (MergePoints, also without points), optionally ExitRoute + EditAssembly + RouteWires. Increments state_version.",
@@ -1276,7 +1310,7 @@
   "input": {
    "params": {
     "route": "string (required — the route sub-assembly)",
-    "plan": "string (required — JSON {fan_out, paths} or a .json file path)",
+    "plan": "string (required — JSON {fan_out, paths} or a .json file path; a file with {configurations: {name: plan}} takes <file>#<name>)",
     "from_to": "string (required with reimport — from-to .xlsx)",
     "cable_library": "string (optional — cable library XML)",
     "reimport": "boolean (optional, default true)",
@@ -1290,25 +1324,75 @@
     "csv_path": "string (optional — wire table CSV after the draw)",
     "compare_to": "string (optional — earlier wire table CSV)",
     "csv_note": "string (optional — '# ' first line of the CSV)",
-    "max_kink_deg": "number (optional, default 15)"
+    "max_kink_deg": "number (optional, default 15)",
+    "document": "string (optional - title or file path of the OPEN assembly holding the route, activated first; fails, changing nothing, when not open)",
+    "max_follow_move": "number (optional, default 0 = off, m - a free end moving further stops the call before any draw: checked before the re-import against the connectors' current stub ends, and after the follow step)"
    }
   },
-  "output": "COMPLETED | route_follow | (a malformed plan fails first, before any model call: path without name, bend_radii count != points - 2, bad points, lead_points key naming no path) {route, import?, candidates, moves, dry_run, drawn?, coverings?, status?, csv?, timings_s {export_coverings?, import?, follow, dry_run, draw?, coverings_import?, status?, total}}"
+  "output": "COMPLETED | route_follow | (a malformed plan fails first, before any model call: path without name, bend_radii count != points - 2, bad points, lead_points key naming no path) {route, document, import?, precheck_error?, stopped_by_max_follow_move? {max_follow_move_mm, checked, over}, reason?, candidates, moves, dry_run, drawn?, coverings?, status?, csv?, timings_s {precheck?, export_coverings?, import?, follow, dry_run, draw?, coverings_import?, status?, total}}"
+ },
+ "route_bundle_lengths": {
+  "description": "ADAPTER-SIDE (routing_status; read-only): one length per drawn harness bundle so each wire's bundles sum to its routed cut length: route segment groups by wire set (exact_set), connector end legs (end_leg), least squares with a weak segment prior for the rest (lsq).",
+  "input": {
+   "params": {
+    "route": "string (required - the route sub-assembly)",
+    "bundles": "string (required - JSON {bundle: [wires]} membership, or {bundle: {wires, ends: [end1, end2]}} for the path check)",
+    "terminations": "string (optional - as routing_status: {\"<REF>.<pin>\" | \"<REF>\" | \"*\": allowance_mm | {allowance_mm, ...}})",
+    "prior_weight": "number (optional, default 0.05 - prior row weight; wire rows weigh 1)",
+    "min_mm": "number (optional, default 3 - warn below)",
+    "exclude_wires": "string (optional - JSON list or comma list of wires left out of the fit)",
+    "fit_total": "boolean (optional, default false - fit total cut lengths incl. termination allowances)",
+    "refit_exact": "boolean or null (optional, default null = auto: exact bundles fixed unless they leave a residual over 1 mm in a fully determined system; true / false force)",
+    "csv_path": "string (optional - bundle + wire table CSV)",
+    "csv_note": "string (optional - '# ' first line of the CSV)"
+   }
+  },
+  "output": "COMPLETED | route_bundle_lengths | {route, bundles [{name, length_mm, source, wires, end_legs_mm?, prior_mm?, undetermined?}], rank, unknowns, lsq_unknowns, wires [{name, routed_mm, sum_of_bundles_mm, residual_mm, bundles, total_cut_length_mm?}], max_residual_mm, path_check, warnings, csv?}"
  },
  "plan_probe_sizes": {
-  "description": "ADAPTER-SIDE (routing_status check_stubs, route_path fan_out dry run; read-only): walks every from-to wire of the route through the plan's path tree (nodes = path ends within snap_mm; a wire end enters at its connector's fan join, else its stub end), counts the wires per path and sizes each path by covering_rule (largest min_wires <= count; no match: the single wire's OD or 1.15*sqrt(sum OD^2)); writes probe_out for check_path_clearance(paths_file).",
+  "description": "ADAPTER-SIDE (routing_status check_stubs, route_path fan_out dry run; read-only): walks every from-to wire of the route through the plan's path tree (nodes = path ends within snap_mm; a wire end enters at its connector's fan join, else its stub end), counts the wires per path and sizes each path by covering_rule (largest min_wires <= count; no match: the single wire's OD or 1.15*sqrt(sum OD^2)); writes probe_out for check_path_clearance(paths_file). Also predicts each wire's routed length before drawing (filleted path lengths + fan legs + stubs) and compares builds (variants) against tolerance_mm.",
   "input": {
    "params": {
     "route": "string (required — the route sub-assembly)",
-    "plan": "string (required — JSON {fan_out, paths} or a .json file path, active assembly coordinates)",
+    "plan": "string (required — JSON {fan_out, paths} or a .json file path; a file with {configurations: {name: plan}} takes <file>#<name>, active assembly coordinates)",
     "covering_rule": "string (optional, default '[]' — JSON [[min_wires, outside_diameter_m], ...])",
     "default_diameter": "number (optional, default 0.006 m — a path carrying no wire)",
     "probe_out": "string (optional — probe JSON, default <plan>.probe.json)",
     "snap_mm": "number (optional, default 1.0 — path end / wire end snapping)",
-    "max_kink_deg": "number (optional, default 15 — as route_path, for the fan dry run)"
+    "max_kink_deg": "number (optional, default 15 — as route_path, for the fan dry run)",
+    "terminations": "string (optional - JSON {REF.pin | REF | '*': allowance_mm | {allowance_mm, ...}}: adds predicted_total)",
+    "variants": "string (optional - JSON [{name, route, plan}] other builds of the same harness (routes in the active assembly, no configuration switching): per-wire predicted length spread)",
+    "tolerance_mm": "number (optional, default 1.0 - variant delta tolerance)"
    }
   },
-  "output": "COMPLETED | plan_probe_sizes | {route, paths, diameters_mm, path_sizes, wires, placed, outside, outside_wires?, problems_count, problems, stubs_not_found?, probe_out}"
+  "output": "COMPLETED | plan_probe_sizes | {route, paths, diameters_mm, path_sizes, wires, placed, outside, outside_wires?, problems_count, problems, stubs_not_found?, probe_out (paths + predicted per-wire rows), predicted_lengths {wire: mm}, predicted_total?, predicted_estimated?, variants? {tolerance_mm, max_delta_mm, out_of_tolerance, deltas, missing_in_some?}}"
+ },
+ "check_plan": {
+  "description": "ADAPTER-SIDE (routing_status check_stubs, route_path fan_out + paths dry run, plan_probe_sizes, then grid_probe offline or check_path_clearance in top_document; read-only for the model): one compact verdict per plan iteration: dry-run problems (sharp junctions, no room, cycles), path sizes, probe result; full JSON and the probe file in out_dir.",
+  "input": {
+   "params": {
+    "route": "string (required - the route sub-assembly)",
+    "plan": "string (required - JSON {fan_out, paths} or a .json file path; a file with {configurations: {name: plan}} takes <file>#<name>)",
+    "top_document": "string (optional - title or path of the document to probe in (live) / to read frame_component in (grid); the route's document is activated again afterwards)",
+    "covering_rule": "string (optional, default '[]' - as plan_probe_sizes)",
+    "probe": "string (optional, default 'grid' - 'grid' | 'live' | 'none')",
+    "grid_file": "string (required with probe='grid' - saved occupancy_grid JSON)",
+    "names": "string (optional - JSON list of plan path names to probe)",
+    "out_dir": "string (optional - folder for <plan>.probe.json and <plan>.check.json; default next to the plan)",
+    "frame_component": "string (optional - the route's sub-assembly instance in top_document: live probe frame, or one transform read for the grid)",
+    "document": "string (optional - title or path of the OPEN route document, activated first)",
+    "frame_transform": "string (optional, grid - JSON 13 numbers or 4x4 into the grid's frame)",
+    "clearance": "number (optional, default 0, m - margin (grid) / clearance (live))",
+    "ignore": "string (optional, default '[]', live - name fragments left out of the verdict)",
+    "ignore_ends_mm": "number (optional, default 0, grid - path ends skipped)",
+    "default_diameter": "number (optional, default 0.006 m - a path with no wire)",
+    "snap_mm": "number (optional, default 1.0)",
+    "max_kink_deg": "number (optional, default 15)",
+    "max_paths": "integer (optional, default 24, live - batch size)",
+    "limit": "integer (optional, default 50 - hits / interferences per path or batch)"
+   }
+  },
+  "output": "COMPLETED | check_plan | {verdict OK|PROBLEMS, reasons, route, document, dry_run {problems only}, sizes {paths, diameters_mm, problems_count, problems, predicted_wires}, probe {mode, clear, ...first 10 hits / interferences}, files {probe_out, check}, timings_s {status, dry_run, sizes, probe?, total}}"
  },
  "find_corridor": {
   "description": "ADAPTER-SIDE (calls occupancy_grid unless grid_file is given, then pure-Python corridor planner; read-only): finds up to max_candidates diverse, bend-radius-feasible filleted polylines from start to end through the real tessellated free space.",

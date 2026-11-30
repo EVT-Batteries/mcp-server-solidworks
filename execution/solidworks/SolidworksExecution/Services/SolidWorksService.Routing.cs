@@ -291,12 +291,17 @@ namespace SolidworksExecution.Services
                             ["to"] = SafeStr(() => wire.ToComponentReference) + "." + SafeStr(() => wire.ToPinReference),
                         };
                         try { wj["cut_length_mm"] = Math.Round(wire.GetCuttingLength() * 1000.0, 2); } catch { }
+                        // Always emit `segments` (empty = the wire runs through no route segment, e.g.
+                        // detached stubs): callers tell "no path" from "no data" by the key.
+                        var segIds = new JArray();
                         try
                         {
-                            if (wire.GetRouteSegmentIDs() is int[] ids) wj["segments"] = new JArray(ids);
-                            else if (wire.GetRouteSegmentIDs() is object[] oids) wj["segments"] = new JArray(oids);
+                            object so = wire.GetRouteSegmentIDs();
+                            if (so is int[] ids) foreach (var id in ids) segIds.Add(id);
+                            else if (so is object[] oids) foreach (var id in oids) segIds.Add(Convert.ToInt32(id));
                         }
-                        catch { }
+                        catch (Exception ex) { wj["segments_error"] = ex.Message; }
+                        wj["segments"] = segIds;
                         try
                         {
                             var errs = new JArray();
@@ -1581,6 +1586,11 @@ namespace SolidworksExecution.Services
             if (!EnsureConnected())
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                     "COM_ATTACH_FAILED", "SolidWorks process not found or COM not registered.");
+            // replaces: documents of the replaced route set read-only by this call, and the
+            // "don't prompt to save read-only referenced documents (discard changes)" preference
+            // as it was before; both restored in finally.
+            var readOnlySet = new List<IModelDoc2>();
+            bool? prevNoPrompt = null;
             try
             {
                 var p = request.Params as JObject;
@@ -1633,6 +1643,7 @@ namespace SolidworksExecution.Services
                         steps.Add($"activate configuration {showIn[0]}: " + doc.ShowConfiguration2(showIn[0]));
                 }
                 var oldFiles = new List<string>();
+                JArray closedWithoutSaving = null;
                 if (!string.IsNullOrEmpty(replaces))
                 {
                     var old = FindComponentByName(asm, replaces);
@@ -1651,6 +1662,34 @@ namespace SolidworksExecution.Services
                         oldFiles.AddRange(new[] { op, b0 + "-fromToList.xml", b0 + "-segmentList.xml" });
                     }
                     string oldPath = ComponentPath(old);
+                    // Never save the replaced route: mark its documents read-only and switch on
+                    // "don't prompt to save read-only referenced documents (discard changes)", so
+                    // releasing them discards their changes without a dialog; then close the route
+                    // document with QuitDoc (closes without saving).
+                    var replacedDocs = new List<(IModelDoc2 d, string path, string title, bool modified)>();
+                    bool editingInside = false;
+                    try { editingInside = asm.GetEditTarget() as IModelDoc2 != doc; } catch { }
+                    if (editingInside)
+                        warnings.Add("a route or component is being edited: the replaced route's documents were not set " +
+                            "read-only, so SOLIDWORKS may ask to save them (exit the route first: route_path(points='[]', exit_route=True, route_wires=False))");
+                    foreach (var d in ReplacedRouteDocuments(old))
+                    {
+                        string dp = SafeStr(() => d.GetPathName()), dt = SafeStr(() => d.GetTitle());
+                        bool mod = false;
+                        try { mod = d.GetSaveFlag(); } catch { }
+                        replacedDocs.Add((d, dp, dt, mod));
+                        if (editingInside) continue;
+                        try { if (!d.IsOpenedReadOnly() && d.SetReadOnlyState(true)) readOnlySet.Add(d); } catch { }
+                    }
+                    if (!editingInside)
+                    {
+                        try
+                        {
+                            prevNoPrompt = _solidWorks.GetUserPreferenceToggle(SwExtRefNoPromptOrSave);
+                            _solidWorks.SetUserPreferenceToggle(SwExtRefNoPromptOrSave, true);
+                        }
+                        catch (Exception ex) { warnings.Add("no-save-prompt preference not set: " + ex.Message); }
+                    }
                     doc.ClearSelection2(true);
                     bool sel = old.Select4(false, null, false);
                     bool del = sel && doc.Extension.DeleteSelection2(0);
@@ -1659,6 +1698,29 @@ namespace SolidworksExecution.Services
                     if (!del)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "DELETE_FAILED",
                             $"Could not delete the replaced route {oldPath} (nothing imported).");
+                    // Close the route document (QuitDoc: no save, no prompt) unless another instance
+                    // still uses the file; report every replaced document no longer open.
+                    closedWithoutSaving = new JArray();
+                    foreach (var (d, dp, dt, mod) in replacedDocs)
+                    {
+                        bool isRouteDoc = !string.IsNullOrEmpty(op) && string.Equals(dp, op, StringComparison.OrdinalIgnoreCase);
+                        string key = string.IsNullOrEmpty(dp) ? dt : dp;
+                        bool open = _solidWorks.GetOpenDocumentByName(key) != null;
+                        if (open && isRouteDoc && !FileStillUsed(asm, dp))
+                        {
+                            try { _solidWorks.QuitDoc(dt); } catch (Exception ex) { warnings.Add($"QuitDoc {dt}: {ex.Message}"); }
+                            open = _solidWorks.GetOpenDocumentByName(key) != null;
+                        }
+                        if (!open)
+                        {
+                            readOnlySet.Remove(d);
+                            closedWithoutSaving.Add(new JObject { ["document"] = dt, ["had_unsaved_changes"] = mod });
+                        }
+                        else if (isRouteDoc)
+                            warnings.Add($"the replaced route document {dt} is still open (not saved)");
+                        else if (readOnlySet.Remove(d))
+                            try { d.SetReadOnlyState(false); } catch { }   // still used elsewhere: writable again for the import
+                    }
                 }
                 var refs = JObject.Parse(refsJson);
                 foreach (var kv in refs)
@@ -1809,6 +1871,7 @@ namespace SolidworksExecution.Services
                     }
                     result["deleted_files"] = gone;
                 }
+                if (closedWithoutSaving != null) result["closed_without_saving"] = closedWithoutSaving;
                 if (warnings.Count > 0) result["warnings"] = warnings;
 
                 var response = new ExecutionResponse
@@ -1839,6 +1902,58 @@ namespace SolidworksExecution.Services
             {
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "UNEXPECTED_ERROR", ex.Message);
             }
+            finally
+            {
+                foreach (var d in readOnlySet)
+                    try { d.SetReadOnlyState(false); } catch { }
+                if (prevNoPrompt.HasValue)
+                    try { _solidWorks.SetUserPreferenceToggle(SwExtRefNoPromptOrSave, prevNoPrompt.Value); } catch { }
+            }
+        }
+
+        // swUserPreferenceToggle_e.swExtRefNoPromptOrSave: "Don't prompt to save read-only
+        // referenced documents (discard changes)".
+        private const int SwExtRefNoPromptOrSave = 15;
+
+        // Documents of a route that import_from_to(replaces=...) deletes: the route assembly, its
+        // virtual components and its modified component documents (one level: route parts,
+        // clips). Their release after the delete would otherwise raise "Save changes?" /
+        // "Save Modified Documents" dialogs that block the call.
+        private static List<IModelDoc2> ReplacedRouteDocuments(IComponent2 routeComp)
+        {
+            var docs = new List<IModelDoc2>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void Add(IModelDoc2 d)
+            {
+                if (d == null) return;
+                string key = SafeStr(() => d.GetPathName());
+                if (string.IsNullOrEmpty(key)) key = SafeStr(() => d.GetTitle());
+                if (seen.Add(key)) docs.Add(d);
+            }
+            Add(routeComp.GetModelDoc2() as IModelDoc2);
+            if (routeComp.GetChildren() is object[] kids)
+                foreach (var k in kids)
+                {
+                    var kc = k as IComponent2;
+                    var kd = kc?.GetModelDoc2() as IModelDoc2;
+                    if (kd == null) continue;
+                    bool isVirtual = false, modified = false;
+                    try { isVirtual = kc.IsVirtual; } catch { }
+                    try { modified = kd.GetSaveFlag(); } catch { }
+                    if (isVirtual || modified) Add(kd);
+                }
+            return docs;
+        }
+
+        // Whether any component in the whole tree of the assembly still uses this file.
+        private static bool FileStillUsed(IAssemblyDoc asm, string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            if (asm.GetComponents(false) is object[] all)
+                foreach (var c in all)
+                    if (string.Equals(SafeStr(() => (c as IComponent2)?.GetPathName()), path, StringComparison.OrdinalIgnoreCase))
+                        return true;
+            return false;
         }
 
         // route_guidelines: after a from-to import, the connector pairs to wire show as guidelines;

@@ -59,7 +59,7 @@ def test_fillet_expected_length_matches_formula(deflection_deg):
 
 def test_fillet_per_corner_radii_and_3d_u_loop():
     # A U loop in 3D: four 90 degree bends of radius r replace 4r of the corner legs by 4 * r * pi/2
-    # of arc, so the length is the polyline length minus 4r(2 - pi/2) (the TODO 5b formula).
+    # of arc, so the length is the polyline length minus 4r(2 - pi/2) (the TODO.md service-loop formula).
     d, r, w = 0.05, 0.01, 0.2
     pts = [
         [0, 0, 0],
@@ -291,3 +291,31 @@ def test_check_path_clearance_single_call_applies_limit(monkeypatch):
     assert '"ignored_hits_count":8' in out and '"ignored_hits_truncated":true' in out
     pl = _parse(out)
     assert len(pl["ignored_hits"]) == 2
+
+
+def test_load_plan_arg_configurations(tmp_path):
+    import json as _json
+
+    import assembly_math as _am
+
+    plan_a = {"fan_out": [], "paths": [{"name": "p", "points": [[0, 0, 0], [1, 0, 0]]}]}
+    plan_b = {"fan_out": [], "paths": [{"name": "q", "points": [[0, 0, 0], [0, 1, 0]]}]}
+    one = tmp_path / "one.json"
+    one.write_text(_json.dumps({"note": "n", "configurations": {"Default": plan_a}}), encoding="utf-8")
+    two = tmp_path / "two.json"
+    two.write_text(
+        _json.dumps({"configurations": {"Top": plan_a, "Bottom": plan_b}}), encoding="utf-8"
+    )
+    flat = tmp_path / "flat.json"
+    flat.write_text(_json.dumps(plan_b), encoding="utf-8")
+    assert _am.load_plan_arg(str(one)) == plan_a
+    assert _am.load_plan_arg(f"{two}#bottom") == plan_b
+    assert _am.load_plan_arg(str(flat)) == plan_b
+    assert _am.load_plan_arg(_json.dumps(plan_a)) == plan_a
+    with pytest.raises(ValueError, match="Top, Bottom"):
+        _am.load_plan_arg(str(two))
+    with pytest.raises(ValueError, match="no configuration 'Side'"):
+        _am.load_plan_arg(f"{two}#Side")
+    with pytest.raises(ValueError, match="has no 'configurations'"):
+        _am.load_plan_arg(f"{flat}#Top")
+    assert _am.split_plan_ref(f"{two}#Top") == (str(two), "Top")

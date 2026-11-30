@@ -411,6 +411,40 @@ def load_json_arg(text: str, name: str):
         return json.load(fh)
 
 
+def split_plan_ref(text: str) -> tuple[str, str | None]:
+    """'<file>.json#<configuration>' -> (file, configuration); anything else -> (text, None)."""
+    s = (text or "").strip()
+    if s and s[0] not in "[{" and "#" in s:
+        path, cfg = s.rsplit("#", 1)
+        if os.path.isfile(path.strip()):
+            return path.strip(), cfg.strip() or None
+    return s, None
+
+
+def load_plan_arg(text: str, name: str = "plan"):
+    """A route plan inline or from a file. A stored file may hold one plan per configuration,
+    {configurations: {<name>: {fan_out, paths, ...}}, ...}: '<file>#<name>' picks one
+    (case-insensitive); a file with a single configuration needs no suffix."""
+    src, cfg = split_plan_ref(text)
+    obj = load_json_arg(src, name)
+    confs = obj.get("configurations") if isinstance(obj, dict) else None
+    if isinstance(obj, dict) and not obj.get("paths") and isinstance(confs, dict) and confs:
+        if cfg is None:
+            if len(confs) != 1:
+                raise ValueError(
+                    f"{name}: the file holds one plan per configuration ({', '.join(confs)}): "
+                    f"pass '<file>#<configuration>'"
+                )
+            return next(iter(confs.values()))
+        for key, val in confs.items():
+            if key.lower() == cfg.lower():
+                return val
+        raise ValueError(f"{name}: no configuration '{cfg}' in the file ({', '.join(confs)})")
+    if cfg is not None:
+        raise ValueError(f"{name}: '#{cfg}' given but the file has no 'configurations'")
+    return obj
+
+
 def _key(p, digits: int = 5) -> tuple:
     return tuple(round(v, digits) for v in p)
 

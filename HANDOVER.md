@@ -56,7 +56,7 @@ Unreviewed (taken by the agent without the user; confirm or reverse):
 Routing and lengths:
 
 - `route_path(target_length / vary)`: solve one free parameter (service-loop radius, node station) for
-  a target wire length. The equal-length service loop itself is TODO.md 5b.
+  a target wire length. The equal-length service loop itself is TODO.md item 9.
 - `routing_status` wires: `Routing.cs` sets a wire's `segments` only when `GetRouteSegmentIDs`
   returns an array (the try / catch swallows the rest), so a wire with no path has no key, and
   `assembly_math.wires_without_path` returns None (nothing concluded) when every wire is detached.
@@ -124,6 +124,49 @@ Part and sketch tools:
   connector blocks, dimensions instead of notes, connector tables beside their connectors, formboard
   sheet split.
 
+## Live verification (SOLIDWORKS 2026 SP5.2)
+
+Passed live: `ensure_ready` attached_pid; `sw_activity` (title, CPU, ui_responding, dialogs, the
+progress dialog of a long open read while it ran, PNG grab); `answer_dialog` no match (nothing
+clicked); `insert_component(config)` (applied, unknown name refused with the list, none = the
+file's active one); `start_job(document, auto_answer)` (unknown document refused, nothing
+started); `routing_status` segments on every wire and `terminations_table` with auto matching
+(by part file); `plan_probe_sizes` predicted_lengths equal to the drawn cut lengths (0.01 mm, so
+cut_length includes the stubs); `check_plan` probe none and live (switches back to the route
+document; 6 paths, 328 neighbours, ~4.5 min on a ~1400-component top); `occupancy_grid` +
+`check_path_clearance(grid_file)` (4 paths in ms); `route_bundle_lengths` against a hand solve.
+
+Fixed after the live run, offline-tested, recheck after an MCP restart:
+- `route_bundle_lengths`: refit is automatic (fixed exact bundles left 26 mm on a wire when the
+  route had a segment no drawn bundle matched; the refit gives 0.05 mm).
+- `routing_status(terminations_table)`: entries keep allowance / strip only, other columns via
+  terminations_columns keep (every column of a wide table was copied into each entry).
+- `check_plan` live: the reason names the cause (surface-only neighbours were reported as
+  "interference or unswept path").
+- grid probe `ignore_ends_mm`: only at free path ends (a short link between two junctions was
+  skipped whole and reported not clear).
+- plans stored per configuration (`{configurations: {name: plan}}`): `<file>#<name>`.
+
+Still to run (they change the model: on a local copy, on a real connector move):
+- an empty covering export on a route with detached stubs names `wires_without_path`;
+- check `route_follow(route=<route>, plan=<plan.json>, reimport=False, draw=False, max_follow_move=0.001,
+      document=<route doc title>)` on a route whose connector was moved a few mm -> stopped_by_max_follow_move
+      'after the follow step', nothing drawn; `document` in the summary. With document='Nonexistent.SLDASM' ->
+      ToolError "not open", no other call.
+- check `route_follow(..., reimport=True, draw=True, from_to=..., cable_library=..., max_follow_move=0.001)` with a
+      moved connector -> stopped 'before the re-import (nothing changed)': route unchanged (routing_status
+      same route name, no coverings file rewritten).
+- check Save-prompt check (C# TODO 12 + auto_answer), ONLY on the LOCAL CAD copy, with the route changed but
+      unsaved (e.g. a route_path draw not saved): `start_job(tool='import_from_to', args='{"from_to":...,
+      "cable_library":...,"replaces":"<route>","route_wires":false}', document='<top>', auto_answer=
+      '[{"contains":"Save changes to","button":"No"},{"contains":"Save Modified Documents","button":"Don\'t Save"},
+      {"contains":"Discard changes in assembly","button":"Discard changes in assembly"}]')`. Expected with the
+      C# fix: no dialog at all -> answered=[], result has closed_without_saving [{document: <route>.SLDASM,
+      had_unsaved_changes: true}], deleted_files includes the old route, no "still open" warning; afterwards Tools >
+      Options > External References "Don't prompt to save read-only referenced documents" back to its old value;
+      old route file not rewritten (deleted, not modified). If a prompt does show, answered lists the click. Watch
+      with sw_activity meanwhile. Do NOT save the top. Then: a route still in edit mode is not made read-only and the result warns.
+
 ## Lessons worth keeping (also check the skill before re-deriving)
 
 - Flatten: `CreateFlattenRoute(drawingOption=false)` works (returns 0; 1-4 are errors), saves the route
@@ -173,6 +216,6 @@ Part and sketch tools:
 1. Read this file, then `TODO.md` "Next improvements" (ranked) and the skill for build and test steps.
 2. Rebuild the execution server per the skill; commit the rebuilt `bin/Debug` files with the source.
 3. Pick from "Open items": the most used by the workspace skills is the equal-length service loop
-   (TODO.md 5b) / target-length solve, then `as_branches` + `bundles`, then `edit_sketch_entities`.
+   (TODO.md item 9) / target-length solve, then `as_branches` + `bundles`, then `edit_sketch_entities`.
 4. Run the offline pytest suite (contract sync) before handing over; `git grep` the fork for project,
    company and user names before every commit.

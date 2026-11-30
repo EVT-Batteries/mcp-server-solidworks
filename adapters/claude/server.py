@@ -23,7 +23,11 @@ from config import LONG_HTTP_TIMEOUT
 from execution_client import call_tool, get_state, ensure_ready as _ensure_ready, ExecutionLayerError
 from response_mapper import CadOperationError, map_response
 import assembly_math as am
+import bundle_lengths as _bundle_lengths
 import corridor as _corridor
+import grid_probe as _grid_probe
+import sw_activity as _swa
+import wire_lengths as _wl
 # NOTE: pycompiler is reached via `from ir_execution_port import run_feature_graph` imported
 # LAZILY inside rebuild_from_ir and submit_feature_graph — a missing compiler tree degrades to a
 # clean tool error instead of killing the whole MCP server at startup.
@@ -146,6 +150,8 @@ _jobs_lock = threading.Lock()
 # Auto-resyncs from the execution layer on an INVALID_STATE_VERSION mismatch
 # (e.g. the execution server was restarted after a rebuild).
 _state_version: int = 0
+# The SolidWorks process the tools drive (ensure_ready's attachedPid; 0 = not known yet).
+_attached_pid: int = 0
 
 
 def _next_operation_id() -> str:
@@ -244,6 +250,20 @@ def _component_transforms(names: list) -> dict:
     return out
 
 
+def _activate_document(document: str, tool: str) -> str:
+    """Make an OPEN document active by its title or file path (the file name is its title);
+    returns the active document's title. ToolError naming the document when it is not open."""
+    doc = document.strip()
+    title = os.path.basename(doc.replace("\\", "/")) if ("/" in doc or "\\" in doc) else doc
+    try:
+        raw = _call_raw("activate_document", {"title": title})
+        map_response(raw)
+    except CadOperationError as exc:
+        raise ToolError(f"{tool}: document '{document}' is not open in SOLIDWORKS (open_document "
+                        f"it first; nothing was done): {exc}") from exc
+    return (raw.get("cadState") or {}).get("activeDocument") or title
+
+
 # ---------------------------------------------------------------------------
 # Tool: ensure_ready  (lifecycle / bootstrap — not a state-versioned CAD op)
 # ---------------------------------------------------------------------------
@@ -259,8 +279,10 @@ def ensure_ready() -> str:
     SolidWorks process the tools drive) and a WARNING when several SolidWorks processes run:
     tools drive the instance the user started last (registered in the ROT as
     SolidWorks_PID_<pid>), never a stale one that only holds the COM class registration."""
-    global _state_version
+    global _state_version, _attached_pid
     body = _ensure_ready()
+    if body.get("attachedPid"):
+        _attached_pid = int(body["attachedPid"])
     if not body.get("comAttached"):
         raise RuntimeError(
             "SolidWorks is not ready | "
@@ -295,20 +317,98 @@ def _run_job(job_id: str, fn, kwargs: dict) -> None:
         job["error"] = str(exc) or repr(exc)
         job["status"] = "failed"
     job["finished"] = time.time()
+    job["done_event"].set()
+
+
+def _auto_answer_rules(auto_answer: str) -> list:
+    """Validated start_job auto_answer rules [{contains, button, max}] (ToolError when malformed)."""
+    try:
+        rules = json.loads(auto_answer or "[]")
+    except json.JSONDecodeError as exc:
+        raise ToolError(f"start_job: auto_answer is not JSON: {exc}") from exc
+    if not isinstance(rules, list):
+        raise ToolError("start_job: auto_answer must be a JSON list of {contains, button, max?}")
+    out = []
+    for i, r in enumerate(rules):
+        if not isinstance(r, dict) or not str(r.get("contains") or "").strip() \
+                or not str(r.get("button") or "").strip():
+            raise ToolError(f"start_job: auto_answer[{i}] needs a non-empty contains and button: {r}")
+        n = r.get("max", 1)
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            raise ToolError(f"start_job: auto_answer[{i}].max must be an integer >= 1")
+        out.append({"contains": str(r["contains"]), "button": str(r["button"]), "max": n, "used": 0})
+    return out
+
+
+def _watch_dialogs(job_id: str, rules: list, every_s: float, pid: int | None) -> None:
+    """start_job auto_answer: while the job runs, click each rule's button in the one dialog it
+    matches (sw_activity.answer_dialog: exact caption, unique match, never ambiguous), at most
+    `max` times per rule; dialogs with buttons that no rule answered are listed as unanswered.
+    Never calls the execution server; its own errors go to job['watch_error']."""
+    job = _jobs[job_id]
+    done = job["done_event"]
+    try:
+        while not done.is_set():
+            clicked, open_now = False, None
+            for rule in rules:
+                if rule["used"] >= rule["max"]:
+                    continue
+                res = _swa.answer_dialog(rule["contains"], rule["button"], pid)
+                if res.get("clicked"):
+                    rule["used"] += 1
+                    job["answered"].append({
+                        "t_s": round(time.time() - job["started"], 1), "contains": rule["contains"],
+                        "button": res.get("button"), "dialog": res.get("dialog"),
+                        "dialog_closed": res.get("dialog_closed"),
+                        "click_returned": res.get("click_returned")})
+                    clicked = True
+                    break
+                open_now = res.get("dialogs") or []
+            if clicked:
+                done.wait(min(every_s, 2.0))
+                continue
+            if open_now is None:   # every rule used up: only list what stays open
+                open_now = _swa.sw_activity(cpu_window_s=0, dialogs=True, pid=pid)["processes"]
+                open_now = [d for p in open_now for d in p.get("dialogs") or []]
+            now = round(time.time() - job["started"], 1)
+            keys = set()
+            for d in open_now:
+                if not d.get("buttons"):
+                    continue   # progress windows: nothing to answer
+                key = f"{d.get('title')} [{'|'.join(d['buttons'])}]"
+                keys.add(key)
+                job["unanswered"].setdefault(key, {"dialog": d.get("title"), "text": d.get("text"),
+                                                   "buttons": d["buttons"], "first_seen_s": now})
+            for key, entry in job["unanswered"].items():
+                entry["open"] = key in keys
+            done.wait(every_s)
+    except Exception as exc:  # noqa: BLE001 - the watcher never fails the job
+        job["watch_error"] = str(exc) or repr(exc)
 
 
 @mcp.tool(structured_output=False)
-def start_job(tool: str, args: str = "{}") -> str:
+def start_job(tool: str, args: str = "{}", document: str = "", auto_answer: str = "[]",
+              watch_every_s: Annotated[float, Field(gt=0, le=60)] = 3.0) -> str:
     """Run another SolidPilot tool in the background and return at once with a job id; read its
     result with job_status. For calls that run longer than the normal wait (LONG_HTTP_TIMEOUT,
     default 900 s), e.g. import_from_to + route_path on a large assembly, or when other work can
     go on meanwhile. Inside the job the HTTP wait is JOB_HTTP_TIMEOUT (default 4 h).
     tool: the tool's name (e.g. 'route_path'); args: JSON object of its arguments, exactly as the
         tool takes them (strings stay strings: '{"route": "...", "paths": "[...]"}').
+    document: title or file path of an OPEN document to activate before the job starts (fails,
+        starting nothing, when it is not open), so the job acts on it and not on whatever window
+        is in front; the result names it (document=...).
+    auto_answer: JSON [{"contains": str, "button": str, "max": int = 1}]: while the job runs, a
+        watcher thread (Windows API, never the execution server) clicks `button` (exact caption)
+        in the one open SOLIDWORKS dialog whose title, text or button captions contain
+        `contains`, at most `max` times per rule, every watch_every_s seconds (default 3). It
+        never clicks on no match or an ambiguous match (see answer_dialog). E.g. a route
+        re-import: [{"contains": "Save changes to", "button": "No"}]. job_status lists every
+        click (answered) and the dialogs no rule answered (waiting_on_dialog).
     SolidWorks runs one call at a time: while a job runs, other calls that need SolidWorks fail
-    with SOLIDWORKS_BUSY after 20 s (read-only adapter tools such as job_status still answer).
-    Jobs live in this adapter process: an MCP restart loses them (the SolidWorks call itself
-    goes on)."""
+    with SOLIDWORKS_BUSY after 20 s (read-only adapter tools such as job_status and sw_activity
+    still answer). Jobs live in this adapter process: an MCP restart loses them (the SolidWorks
+    call itself goes on)."""
     fn = _JOB_TOOLS.get(tool)
     if fn is None:
         raise ToolError(f"start_job: unknown tool '{tool}'. Tools: {', '.join(sorted(_JOB_TOOLS))}")
@@ -322,15 +422,38 @@ def start_job(tool: str, args: str = "{}") -> str:
         inspect.signature(fn).bind(**kwargs)
     except TypeError as exc:
         raise ToolError(f"start_job: {tool}{inspect.signature(fn)}: {exc}") from exc
+    rules = _auto_answer_rules(auto_answer)
+    active = _activate_document(document, "start_job") if document.strip() else ""
     job_id = uuid.uuid4().hex[:8]
     with _jobs_lock:
         running = [j for j, v in _jobs.items() if v["status"] == "running"]
         _jobs[job_id] = {"tool": tool, "status": "running", "started": time.time(),
-                         "finished": None, "result": None, "error": None}
+                         "finished": None, "result": None, "error": None,
+                         "done_event": threading.Event(), "answered": [], "unanswered": {},
+                         "auto_answer": rules}
     threading.Thread(target=_run_job, args=(job_id, fn, kwargs), daemon=True,
                      name=f"solidpilot-job-{job_id}").start()
+    if rules:
+        threading.Thread(target=_watch_dialogs, args=(job_id, rules, watch_every_s, _attached_pid or None),
+                         daemon=True, name=f"solidpilot-job-{job_id}-watch").start()
     note = f" | WARNING jobs still running: {', '.join(running)} (SolidWorks takes one call at a time)" if running else ""
-    return f"STARTED | job_id={job_id} | tool={tool}{note}"
+    doc = f" | document={active}" if active else ""
+    watch = f" | auto_answer={len(rules)} rule(s)" if rules else ""
+    return f"STARTED | job_id={job_id} | tool={tool}{doc}{watch}{note}"
+
+
+def _job_dialog_notes(job: dict) -> str:
+    """' | answered=[...] | waiting_on_dialog=...' for a job with auto_answer rules ('' without)."""
+    if not job.get("auto_answer"):
+        return ""
+    text = f" | answered={json.dumps(job['answered'], separators=(',', ':'))}"
+    waiting = [f"'{e['dialog']}' [{', '.join(e['buttons'])}] since {e['first_seen_s']} s"
+               for e in job["unanswered"].values() if e.get("open")]
+    if waiting and job["status"] == "running":
+        text += " | waiting_on_dialog=" + "; ".join(waiting)
+    if job.get("watch_error"):
+        text += f" | watch_error={job['watch_error']}"
+    return text
 
 
 @mcp.tool(structured_output=False)
@@ -339,7 +462,9 @@ def job_status(job_id: str = "", wait_s: Annotated[float, Field(ge=0, le=600)] =
     job_id: the job; empty = list every job of this adapter (id, tool, status, elapsed).
     wait_s: wait up to this many seconds for the job to finish before answering (0 = answer now).
     Returns RUNNING with the elapsed time, or DONE with the tool's own result text, or FAILED
-    with its error."""
+    with its error. A job started with auto_answer also reports answered (each click: time,
+    rule, button, dialog, dialog_closed) and, while running, waiting_on_dialog (open dialogs with
+    buttons that no rule answered: answer them with answer_dialog or ask the user)."""
     if not job_id:
         if not _jobs:
             return "NO JOBS"
@@ -354,11 +479,70 @@ def job_status(job_id: str = "", wait_s: Annotated[float, Field(ge=0, le=600)] =
     while job["status"] == "running" and time.time() < deadline:
         time.sleep(min(1.0, max(0.0, deadline - time.time())))
     elapsed = round((job["finished"] or time.time()) - job["started"])
+    notes = _job_dialog_notes(job)
     if job["status"] == "running":
-        return f"RUNNING | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s"
+        return f"RUNNING | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s{notes}"
     if job["status"] == "failed":
-        raise ToolError(f"FAILED | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s | {job['error']}")
-    return f"DONE | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s | {job['result']}"
+        raise ToolError(f"FAILED | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s{notes} | {job['error']}")
+    return f"DONE | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s{notes} | {job['result']}"
+
+
+# ---------------------------------------------------------------------------
+# Tools: sw_activity / answer_dialog  (adapter-side, Windows API, never the execution server)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def sw_activity(cpu_window_s: Annotated[float, Field(ge=0, le=60)] = 1.0, dialogs: bool = True,
+                grab_path: str = "", pid: int = 0) -> str:
+    """ADAPTER-SIDE, never queues behind a running SolidWorks call: what SOLIDWORKS is doing, read
+    from Windows. Per SLDWORKS.exe process (or only `pid`): main window title (e.g. the document
+    or sketch being edited), ui_responding (its UI thread answered WM_NULL within 2 s; false while
+    a long API call runs), CPU over cpu_window_s seconds (cpu_pct = share of the machine as Task
+    Manager shows it, cpu core-% = 100 per busy core; ~0 = waiting, e.g. on a dialog), uptime,
+    and its open dialogs (title, static text, button captions, check / radio options; SOLIDWORKS
+    draws some prompts' text itself, so text can be empty and only the title and buttons show).
+    grab_path: '' = no image; a .png / .bmp path = PrintWindow grab of the main window (of `pid`,
+    else the most recently started SOLIDWORKS). The grab may show an OLD frame while the UI thread
+    is blocked (ui_responding=false): trust title, CPU and dialogs first. Minimised windows give
+    no grab. Delete the image after reading it.
+    pid: 0 = every SOLIDWORKS process (ensure_ready reports the attached one). Use during a
+    start_job job to tell 'working' (CPU busy, no dialog) from 'waiting' (CPU ~0, a dialog or a
+    PropertyManager title) and answer prompts with answer_dialog."""
+    try:
+        return _swa.format_activity(_swa.sw_activity(cpu_window_s, dialogs, grab_path, pid or None))
+    except (OSError, ValueError) as exc:
+        raise ToolError(f"sw_activity: {exc}") from exc
+
+
+@mcp.tool(structured_output=False)
+def answer_dialog(contains: str, button: str, pid: int = 0) -> str:
+    """ADAPTER-SIDE: click one button of one open SOLIDWORKS dialog, without going through the
+    execution server (works while a call waits on the dialog). contains: case-insensitive text
+    the dialog's title, static text or button captions (joined with '|') must contain, e.g.
+    'Save changes to' or 'Discard changes in assembly'; button: the exact caption to click ('&'
+    ignored, case-sensitive), e.g. 'No'. pid: 0 = every SOLIDWORKS process. Clicks only when
+    exactly one dialog matches and it has exactly one enabled button with that caption;
+    otherwise NOT CLICKED with the reason (no_dialog / no_button / ambiguous_dialog /
+    ambiguous_button / button_disabled / dialog_changed) and the open dialogs. Returns CLICKED
+    with dialog_closed and the dialogs still open (a second prompt often follows)."""
+    try:
+        res = _swa.answer_dialog(contains, button, pid or None)
+    except (OSError, ValueError) as exc:
+        raise ToolError(f"answer_dialog: {exc}") from exc
+    lines = []
+    for d in res.get("dialogs") or []:
+        parts = [f"  dialog '{d['title']}' [{d['class']}]"]
+        if d.get("text"):
+            parts.append("text: " + " / ".join(d["text"]))
+        if d.get("buttons"):
+            parts.append("buttons: " + " ".join(f"[{b}]" for b in d["buttons"]))
+        lines.append(" | ".join(parts))
+    tail = ("\n" + "\n".join(lines)) if lines else ""
+    if res.get("clicked"):
+        return (f"CLICKED '{res['button']}' in '{res['dialog']}' | pid={res['pid']} | "
+                f"dialog_closed={res['dialog_closed']} | click_returned={res['click_returned']} | "
+                f"open dialogs: {len(res.get('dialogs') or [])}{tail}")
+    return (f"NOT CLICKED | reason={res['reason']} | {res['detail']} | "
+            f"open dialogs: {len(res.get('dialogs') or [])}{tail}")
 
 
 # ---------------------------------------------------------------------------
@@ -552,7 +736,12 @@ def insert_component(
         analyze_assembly(components) reports). Needed for rotated placements.
     fixed: True fixes the occurrence (its transform becomes authoritative); False leaves it
         floating for mates to position. The state is applied explicitly either way.
-    Returns the runtime component name (e.g. 'Shaft-2') + fixed/transform readbacks."""
+    config: the configuration the new instance references (matched case-insensitively against
+        the file's configurations; an unknown name fails with CONFIGURATION_NOT_FOUND, listing
+        them, and inserts nothing). Empty = the file's active configuration.
+    Returns the runtime component name (e.g. 'Shaft-2') + fixed/transform readbacks and
+    applied_configuration (the configuration the instance references after the rebuild;
+    configuration_warning when a requested one did not stick)."""
     params = {"file_path": file_path, "x": x, "y": y, "z": z, "fixed": fixed}
     if config:
         params["config"] = config
@@ -2117,7 +2306,9 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
                    csv_path: str = "", compare_to: str = "", csv_note: str = "",
                    check_stubs: bool = True,
                    stub_tolerance_mm: Annotated[float, Field(gt=0)] = 0.05,
-                   compact: bool = False, from_to: str = "") -> str:
+                   compact: bool = False, from_to: str = "", terminations_table: str = "",
+                   terminations_map: str = "", terminations_columns: str = "",
+                   terminations_default: str = "") -> str:
     """Read SOLIDWORKS Routing state (read-only, does NOT change state_version).
     Always: whether the Routing add-in is loaded and its cable / component library files;
     verbose=True: every library file location and the from-to header definitions (an EMPTY one
@@ -2146,6 +2337,16 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
         Each wire then gets termination {from, to} (the matching entries, extra keys kept) and
         total_cut_length_mm = cut_length_mm + both allowances: the length to cut, strip
         included. Wires with an end lacking an entry: terminations_missing.
+    terminations_table (with route): CSV of termination allowances, one row per housing or part
+        number (columns Housing | Part_number | Part | Key, Allowance_mm, Strip_mm; other
+        headers via terminations_columns JSON {key, allowance, strip, keep: [columns] | "all"};
+        other columns are left out unless named in keep), resolved adapter-side into `terminations` (explicit
+        terminations entries win). terminations_map: JSON {"REF" | "REF.pin": row key | "auto"}
+        or 'auto' (default): auto matches each connector of the route by its part file name,
+        configuration, then instance name (exact, else the longest row key contained; costs one
+        routing_status + one component_status read). terminations_default: allowance_mm or a
+        row key for '*' (every end without its own entry). Adds terminations_source {table,
+        matched {ref: {key, how}}, unmatched [{ref, reason}]}.
     csv_path (with route): also write the wire table to this CSV (UTF-8): Wire, From, To, Spec,
         CutLength_mm, MinArcRadius_mm, MaxKink_deg, Errors (+ TotalCutLength_mm with
         terminations), one row per wire in wire-number order, csv_note as a '# ' first line.
@@ -2171,10 +2372,19 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
     cable_library, reimport=True, draw=True) redraws the same plan in one call."""
     if from_to.strip() and not route.strip():
         raise ToolError("routing_status: from_to needs route (the route whose import to compare).")
+    source = None
+    if terminations_table.strip():
+        if not route.strip():
+            raise ToolError("routing_status: terminations_table needs route (whose connectors to match).")
+        terminations, source = _terminations_from_table(
+            route, terminations, terminations_table, terminations_map, terminations_columns,
+            terminations_default)
     if from_to.strip():
         raw, pl = _call_json("routing_status", _routing_status_params(
             route, verbose, connectors, terminations, max_kink_deg, check_stubs, stub_tolerance_mm))
         pl["from_to_check"] = _from_to_check(pl, route, from_to)
+        if source:
+            pl["terminations_source"] = source
         if compact:
             _compact_status(pl)
         return _text_with(raw, pl)
@@ -2188,9 +2398,12 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
     if route.strip() and check_stubs:
         params["check_stubs"] = True
         params["stub_tolerance_mm"] = stub_tolerance_mm
-    if compact and not csv_path.strip():
+    if (compact or source) and not csv_path.strip():
         raw, pl = _call_json("routing_status", params)
-        _compact_status(pl)
+        if source:
+            pl["terminations_source"] = source
+        if compact:
+            _compact_status(pl)
         return _text_with(raw, pl)
     if not csv_path.strip():
         return _call("routing_status", params)
@@ -2205,9 +2418,12 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
     except (IndexError, ValueError, AttributeError) as exc:
         raise ToolError(f"routing_status: no wire table in the result to write ({exc}).") from exc
     rows, changed = _write_wire_csv(csv_path, wires, previous, csv_note)
-    if compact:
+    if compact or source:
         pl = _payload_of(raw)
-        _compact_status(pl)
+        if source:
+            pl["terminations_source"] = source
+        if compact:
+            _compact_status(pl)
         text = _text_with(raw, pl)
     text += f" | csv={csv_path} rows={rows}"
     if compare_to.strip():
@@ -2231,6 +2447,61 @@ def _routing_status_params(route: str, verbose: bool, connectors: str, terminati
         params["check_stubs"] = True
         params["stub_tolerance_mm"] = stub_tolerance_mm
     return params
+
+
+def _terminations_from_table(route: str, terminations: str, table: str, mapping: str,
+                             columns: str, default: str) -> tuple:
+    """(terminations JSON for routing_status, terminations_source) from a termination table CSV.
+    'auto' entries read the route's connectors: routing_status stub check (component per wire
+    end) + component_status (file, configuration, reference). Explicit `terminations` win."""
+    try:
+        cols = am.load_json_arg(columns, "terminations_columns") or {}
+        if not isinstance(cols, dict):
+            raise ValueError("terminations_columns: JSON {key, allowance, strip, keep}")
+        rows = _wl.load_terminations_table(
+            table.strip(), key_column=cols.get("key"), allowance_column=cols.get("allowance"),
+            strip_column=cols.get("strip"),
+            keep_columns=None if cols.get("keep") == "all" else cols.get("keep", []))
+        m = mapping.strip() or "auto"
+        mp = "auto" if m.lower() == "auto" else am.load_json_arg(m, "terminations_map")
+        connectors = []
+        if mp == "auto" or (isinstance(mp, dict) and any(str(v).lower() == "auto" for v in mp.values())):
+            _, st = _call_json("routing_status", {"route": route, "verbose": False, "check_stubs": True,
+                                                  "stub_tolerance_mm": 0.05})
+            ref_of: dict = {}
+            for s in ((st.get("route") or {}).get("stub_check") or {}).get("stubs") or []:
+                if isinstance(s, dict) and s.get("component"):
+                    ref_of.setdefault(str(s["component"]), str(s.get("end") or "").split(".", 1)[0])
+            comps = sorted(ref_of)
+            listed: dict = {}
+            if comps:
+                _, cs = _call_json("component_status", {
+                    "components": json.dumps(comps), "recursive": True, "limit": max(10, len(comps)),
+                    "include_mates": False, "boxes": False, "time_budget_s": 60.0})
+                listed = {c.get("component"): c for c in cs.get("components") or [] if isinstance(c, dict)}
+            for comp in comps:
+                c = listed.get(comp) or {}
+                connectors.append({"reference": c.get("reference") or ref_of[comp], "component": comp,
+                                   "file": c.get("file"), "configuration": c.get("configuration")})
+        dflt: object = None
+        if default.strip():
+            try:
+                dflt = float(default)
+            except ValueError:
+                dflt = am.load_json_arg(default, "terminations_default") if default.strip()[0] in "[{" \
+                    else default.strip()
+        res = _wl.build_terminations(rows, mp, connectors, dflt)
+        terms = dict(res["terminations"])
+        explicit = am.load_json_arg(terminations, "terminations") if terminations.strip() else None
+        if explicit:
+            if not isinstance(explicit, dict):
+                raise ValueError("terminations: JSON object")
+            terms.update(explicit)
+    except (ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
+        raise ToolError(f"routing_status: terminations_table: {exc}") from exc
+    source = {"table": os.path.abspath(table.strip()), "matched": res["matched"],
+              "unmatched": res["unmatched"]}
+    return json.dumps(terms), source
 
 
 _XLSX_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
@@ -2871,6 +3142,10 @@ def check_path_clearance(
     frame_component: str = "",
     paths_file: str = "",
     names: str = "",
+    grid_file: str = "",
+    ignore_ends_mm: Annotated[float, Field(ge=0)] = 0.0,
+    step_mm: Annotated[float, Field(gt=0)] = 0.5,
+    frame_transform: str = "",
 ) -> str:
     """Is a candidate bundle path free in the ACTIVE ASSEMBLY, before any route or bundle part is
     drawn on it? Read-only for the model: builds the path as a circular-profile tube (same
@@ -2908,7 +3183,67 @@ def check_path_clearance(
     frame_component: the points are in THIS component's coordinates (an instance path of the
     active assembly, e.g. a sub-assembly holding a route: route plans are in its frame); they are
     mapped to the active assembly before the check (result frame_component, frame_transform).
-    Reported boxes and positions are in the active assembly's coordinates."""
+    Reported boxes and positions are in the active assembly's coordinates.
+    grid_file: probe OFFLINE against a saved occupancy_grid JSON (occupancy_grid out_path or
+    find_corridor save_grid) instead of the live assembly: no SOLIDWORKS call, milliseconds per
+    path. Each filleted path is sampled every step_mm (default 0.5); per path clear,
+    min_clearance_mm (tube surface to the nearest occupied voxel), hits merged into runs [{kind
+    clash|margin, leg, at_mm_along_path, from_mm, to_mm, near_corner, clearance_mm, point_mm}]
+    (`clearance` is the margin), outside_grid runs (the grid box does not cover the path:
+    unknown, not clear) and a summary. at_mm_along_path is measured along the FILLETED curve here
+    (the live probe reports the station on the unfilleted polyline), near_corner = on the
+    corner's arc or within 10 mm of it. Points must be in the grid's frame: frame_transform (JSON
+    13 numbers or a 4x4) or frame_component (one read-only component_status call for its
+    transform in the active assembly) maps them into it. ignore_ends_mm skips that length at FREE path
+    ends (the connector contacts); ends shared with another path of the input are junctions
+    and stay checked (keep_probe / ignore do not apply). Accurate to about one voxel (a
+    voxel is occupied when any surface touches it): confirm the final route live."""
+    if grid_file.strip():
+        return "COMPLETED | check_path_clearance(grid) | " + json.dumps(_clearance_grid(
+            points, diameter, bend_radius, bend_radii, paths, clearance, ignore, limit, keep_probe,
+            frame_component, paths_file, names, grid_file, ignore_ends_mm, step_mm, frame_transform),
+            separators=(",", ":"))
+    raw, pl, frame_note = _clearance_live(
+        points, diameter, bend_radius, bend_radii, paths, clearance, ignore, include_hidden,
+        ignore_same_parent, limit, keep_probe, max_paths, frame_component, paths_file, names)
+    return _text_with(raw, pl) + frame_note
+
+
+def _clearance_grid(points: str, diameter: float, bend_radius: float, bend_radii: str, paths: str,
+                    clearance: float, ignore: str, limit: int, keep_probe: bool, frame_component: str,
+                    paths_file: str, names: str, grid_file: str, ignore_ends_mm: float,
+                    step_mm: float, frame_transform: str) -> dict:
+    """check_path_clearance(grid_file=...): grid_probe.probe_grid on a saved grid; clear = every
+    path clear. frame_component costs one read-only component_status call."""
+    if keep_probe or (ignore or "").strip() not in ("", "[]"):
+        raise ToolError("check_path_clearance: grid_file mode has no keep_probe / ignore "
+                        "(use ignore_ends_mm for the connector contacts)")
+    xf = frame_transform.strip() or None
+    if frame_component.strip():
+        if xf:
+            raise ToolError("check_path_clearance: give frame_component or frame_transform, not both")
+        xf = _component_transforms([frame_component])[frame_component]["transform"]
+    path = os.path.abspath(grid_file.strip())
+    try:
+        res = _grid_probe.probe_grid(
+            path, points=points, paths=paths, paths_file=paths_file.strip() or None,
+            names=names.strip() or None, diameter=diameter, bend_radius=bend_radius,
+            bend_radii=bend_radii, margin=clearance, step_mm=step_mm, frame_transform=xf,
+            ignore_ends_mm=ignore_ends_mm, limit=limit)
+    except (_grid_probe.GridProbeError, OSError) as exc:
+        raise ToolError(f"check_path_clearance: {exc}") from exc
+    res["grid_file"] = path
+    if frame_component.strip():
+        res["frame_component"] = frame_component
+    res["clear"] = res["summary"]["clear_count"] == res["summary"]["paths"]
+    return res
+
+
+def _clearance_live(points: str, diameter: float, bend_radius: float, bend_radii: str, paths: str,
+                    clearance: float, ignore: str, include_hidden: bool, ignore_same_parent: bool,
+                    limit: int, keep_probe: bool, max_paths: int, frame_component: str,
+                    paths_file: str, names: str) -> tuple:
+    """check_path_clearance in the active assembly: (raw response, payload, frame note)."""
     try:
         plist = None
         if paths_file.strip():
@@ -2965,7 +3300,7 @@ def check_path_clearance(
     if plist is None:
         raw, pl = _call_json("check_path_clearance", params)
         am.limit_ignored_hits(pl, limit)
-        return _text_with(raw, pl) + frame_note
+        return raw, pl, frame_note
     path_names = [p.get("name") for p in plist]
     named = any(n is not None for n in path_names)
     server_paths = [{k: v for k, v in p.items() if k != "name"} for p in plist]
@@ -2976,7 +3311,7 @@ def check_path_clearance(
         if named:
             am.label_hits(pl, 0, path_names)
         am.limit_ignored_hits(pl, limit)
-        return _text_with(raw, pl) + frame_note
+        return raw, pl, frame_note
     results, raw, start = [], None, 0
     for group in groups:
         params["paths"] = json.dumps(group)
@@ -2993,7 +3328,7 @@ def check_path_clearance(
         raise ToolError("check_path_clearance: every batch failed: "
                         + "; ".join(str(u.get("error")) for _, pl in results for u in pl["unswept_paths"][:1]))
     merged = am.merge_clearance_results(results, path_names, limit)
-    return _text_with(raw, merged) + frame_note
+    return raw, merged, frame_note
 
 
 def _route_path_params(route: str, *, dry_run: bool, fan_out: list, paths: list,
@@ -3040,8 +3375,10 @@ class _StepTimer:
 
 def _plan_base(plan: str, route: str, temp_folder: str) -> str:
     """Path stem for files derived from a plan: next to a plan file, else <TEMP>/<temp_folder>/<route>."""
-    if os.path.isfile(plan.strip()):
-        return os.path.splitext(os.path.abspath(plan.strip()))[0]
+    src, cfg = am.split_plan_ref(plan)
+    if os.path.isfile(src):
+        stem = os.path.splitext(os.path.abspath(src))[0]
+        return f"{stem}.{''.join(ch if ch.isalnum() or ch in '-_' else '_' for ch in cfg)}" if cfg else stem
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in route)
     folder = os.path.join(os.environ.get("TEMP") or os.getcwd(), temp_folder)
     os.makedirs(folder, exist_ok=True)
@@ -3062,6 +3399,43 @@ def _route_wire_ends(route: str, fan_out: list, max_kink_deg: float = 15.0) -> t
     return st, fans
 
 
+def _follow_candidates(st: dict, fans: list, fan_out: list) -> list:
+    """route_follow's targets for free plan ends: [(label, [x,y,z] m)] = the stub ends of the
+    route's wire ends (fan_out connectors excluded) + the fan joins."""
+    sc = (st.get("route") or {}).get("stub_check") or {}
+    fan_names = {str(f.get("connector")) for f in fan_out}
+
+    def is_fan(comp: str) -> bool:
+        return comp in fan_names or comp.split("/")[-1] in fan_names
+
+    candidates = [(s["end"], [v / 1000.0 for v in s["stub_end_mm"]]) for s in sc.get("stubs") or []
+                  if isinstance(s.get("stub_end_mm"), list) and not is_fan(str(s.get("component", "")))]
+    for f in fans:
+        if isinstance(f.get("join"), list):
+            candidates.append(("fan " + str(f.get("connector")), f["join"]))
+    return candidates
+
+
+def _dry_run_check(dry: dict, max_kink_deg: float) -> tuple:
+    """({sharp_junctions, cycle_count, length_mm, no_room, junctions_near_limit}, clean) of a
+    route_path dry run: no_room = paths whose min_straight_mm < 0.2 (corners too close for
+    their radii); clean = no sharp junction, no cycle, no no_room path."""
+    no_room = [{"path": p.get("name"), "min_straight_mm": (p.get("geometry") or {}).get("min_straight_mm")}
+               for p in dry.get("paths") or []
+               if ((p.get("geometry") or {}).get("min_straight_mm") is not None
+                   and (p.get("geometry") or {}).get("min_straight_mm") < 0.2)]
+    near_limit = [j for j in dry.get("junctions") or [] if (j.get("kink_deg") or 0) > max_kink_deg - 1]
+    out = {"sharp_junctions": dry.get("sharp_junctions"), "cycle_count": dry.get("cycle_count"),
+           "length_mm": dry.get("length_mm"), "no_room": no_room,
+           "junctions_near_limit": near_limit[:12]}
+    return out, not dry.get("sharp_junctions") and not dry.get("cycle_count") and not no_room
+
+
+def _moves_over(moves: list, limit_m: float) -> list:
+    """The follow moves longer than limit_m (moved ends only, not the skipped ones)."""
+    return [m for m in moves if not m.get("skipped") and m["move_mm"] > limit_m * 1000.0]
+
+
 @mcp.tool(structured_output=False)
 def route_follow(
     route: str,
@@ -3080,11 +3454,23 @@ def route_follow(
     compare_to: str = "",
     csv_note: str = "",
     max_kink_deg: Annotated[float, Field(ge=0, le=180)] = 15.0,
+    document: str = "",
+    max_follow_move: Annotated[float, Field(ge=0)] = 0.0,
 ) -> str:
     """Redraw a route after its connectors moved, keeping its bundle plan (adapter-side; changes
     the model unless reimport=False and draw=False). The ACTIVE assembly holds the route.
+    document: title or file path of the OPEN assembly holding the route: activated first (fails,
+    changing nothing, when it is not open), so a window switched in the meantime cannot send the
+    redraw to another assembly. The result names the document acted on.
+    max_follow_move (m, default 0 = off): a free end that would move further than this stops
+    the call: it returns the moves (stopped_by_max_follow_move) and draws nothing. With reimport
+    it is checked BEFORE the re-import, against the connectors' current stub ends (nothing in
+    the model changes; fan joins are checked again after the re-import), and again after the
+    follow step, before the dry run and draw. Re-run with a larger value (or 0) to accept.
     plan: JSON {fan_out: [...], paths: [{name, points (m), bend_radii | bend_radius}, ...]} as
     route_path takes them, inline or a .json file path (route_path's frame: the active assembly).
+    A stored file with one plan per configuration ({configurations: {<name>: plan}}): pass
+    '<file>#<name>' (no suffix needed when it holds one); also plan_probe_sizes / check_plan.
     1. reimport: export the coverings (coverings_path; an existing file is kept when the route
        has none), import_from_to(from_to, cable_library, replaces=route, route_wires=False,
        configurations): new stubs at the connectors' current places; the new route is used next.
@@ -3115,7 +3501,7 @@ def route_follow(
     run it with start_job."""
     timer = _StepTimer("route_follow")
     try:
-        plan_obj = am.load_json_arg(plan, "plan")
+        plan_obj = am.load_plan_arg(plan, "plan")
         leads = am.load_json_arg(lead_points, "lead_points") or {}
     except (ValueError, json.JSONDecodeError) as exc:
         raise ToolError(f"route_follow: {exc}") from exc
@@ -3131,16 +3517,45 @@ def route_follow(
     plan_out = plan_out.strip() or base.removesuffix(".followed") + ".followed.json"
     summary: dict = {"route": route}
     fan_out = plan_obj.get("fan_out") or []
+    if reimport and not from_to.strip():
+        raise ToolError("route_follow: reimport needs from_to (and cable_library)")
+    if document.strip():
+        summary["document"] = _activate_document(document, "route_follow")
 
     def done() -> str:
         summary["timings_s"] = timer.result()
         return "COMPLETED | route_follow | " + json.dumps(summary, separators=(",", ":"))
 
+    def stopped(over: list, when: str) -> str:
+        summary["drawn"] = False
+        summary["stopped_by_max_follow_move"] = {
+            "max_follow_move_mm": round(max_follow_move * 1000.0, 3), "checked": when,
+            "over": over}
+        summary["reason"] = (f"{len(over)} free end(s) would move more than max_follow_move: nothing "
+                             "drawn; check the connectors, then re-run with a larger max_follow_move")
+        return done()
+
     before: dict = {}
     if reimport:
-        if not from_to.strip():
-            raise ToolError("route_follow: reimport needs from_to (and cable_library)")
-        if draw:
+        if max_follow_move > 0:   # before the re-import: plan ends vs the connectors' stub ends now
+            with timer.step("precheck"):
+                try:
+                    st0, fans0 = _route_wire_ends(route, fan_out, max_kink_deg)
+                except (ToolError, CadOperationError) as exc:
+                    st0, fans0 = None, []
+                    summary["precheck_error"] = str(exc)[:300]
+            if st0 is not None:
+                summary.setdefault("document", st0.get("document"))
+                _, moves0 = am.follow_plan(plan_obj, _follow_candidates(st0, fans0, fan_out), leads, max_move)
+                over = _moves_over(moves0, max_follow_move)
+                if over:
+                    summary["moves"] = [m for m in moves0 if m["move_mm"] > 0.001 or m.get("skipped")]
+                    return stopped(over, "before the re-import (nothing changed)")
+                if draw:
+                    before = {w.get("name"): w.get("cut_length_mm")
+                              for w in (st0.get("route") or {}).get("wires") or []
+                              if w.get("name") and isinstance(w.get("cut_length_mm"), (int, float))}
+        if draw and not before:
             try:   # cut lengths before, to report what the redraw changed
                 _, st0 = _call_json("routing_status", {"route": route, "verbose": False})
                 before = {w.get("name"): w.get("cut_length_mm")
@@ -3176,17 +3591,9 @@ def route_follow(
 
     with timer.step("follow"):
         st, fans = _route_wire_ends(route, fan_out, max_kink_deg)
+    summary.setdefault("document", st.get("document"))
     sc = (st.get("route") or {}).get("stub_check") or {}
-    fan_names = {str(f.get("connector")) for f in fan_out}
-
-    def is_fan(comp: str) -> bool:
-        return comp in fan_names or comp.split("/")[-1] in fan_names
-
-    candidates = [(s["end"], [v / 1000.0 for v in s["stub_end_mm"]]) for s in sc.get("stubs") or []
-                  if isinstance(s.get("stub_end_mm"), list) and not is_fan(str(s.get("component", "")))]
-    for f in fans:
-        if isinstance(f.get("join"), list):
-            candidates.append(("fan " + str(f.get("connector")), f["join"]))
+    candidates = _follow_candidates(st, fans, fan_out)
     summary["candidates"] = len(candidates)
     if sc.get("detached_count"):
         summary["detached_stubs"] = sc.get("detached")
@@ -3200,19 +3607,15 @@ def route_follow(
     summary["plan_out"] = plan_out
     summary["moves"] = [m for m in moves if m["move_mm"] > 0.001 or m.get("skipped") or m.get("ambiguous")]
     summary["ends_unchanged"] = len(moves) - len(summary["moves"])
+    if max_follow_move > 0:
+        over = _moves_over(moves, max_follow_move)
+        if over:
+            return stopped(over, "after the follow step" + (" (the route was re-imported)" if reimport else ""))
 
     with timer.step("dry_run"):
         _, dry = _call_json("route_path", _route_path_params(route, dry_run=True, fan_out=fan_out,
                                                              paths=followed["paths"], max_kink_deg=max_kink_deg))
-    no_room = [{"path": p.get("name"), "min_straight_mm": (p.get("geometry") or {}).get("min_straight_mm")}
-               for p in dry.get("paths") or []
-               if ((p.get("geometry") or {}).get("min_straight_mm") is not None
-                   and (p.get("geometry") or {}).get("min_straight_mm") < 0.2)]
-    near_limit = [j for j in dry.get("junctions") or [] if (j.get("kink_deg") or 0) > max_kink_deg - 1]
-    summary["dry_run"] = {"sharp_junctions": dry.get("sharp_junctions"), "cycle_count": dry.get("cycle_count"),
-                          "length_mm": dry.get("length_mm"), "no_room": no_room,
-                          "junctions_near_limit": near_limit[:12]}
-    clean = not dry.get("sharp_junctions") and not dry.get("cycle_count") and not no_room
+    summary["dry_run"], clean = _dry_run_check(dry, max_kink_deg)
     if not draw:
         summary["next"] = ("draw: route_follow(route=new route, plan=plan_out, reimport=False, draw=True)"
                            if clean else "fix plan_out (see dry_run), then draw")
@@ -3283,6 +3686,9 @@ def plan_probe_sizes(
     probe_out: str = "",
     snap_mm: Annotated[float, Field(gt=0)] = 1.0,
     max_kink_deg: Annotated[float, Field(ge=0, le=180)] = 15.0,
+    terminations: str = "",
+    variants: str = "",
+    tolerance_mm: Annotated[float, Field(gt=0)] = 1.0,
 ) -> str:
     """Size the clearance probes of a route plan like the route SOLIDWORKS will draw (adapter-side,
     read-only). The ACTIVE assembly holds the route (as for route_path / route_follow).
@@ -3304,27 +3710,68 @@ def plan_probe_sizes(
     default_diameter (m): a path that carries no wire.
     probe_out: the probe file (default next to the plan file: <name>.probe.json; inline plans go to
         the temp folder): {route, covering_rule_mm, paths: [{name, points, bend_radii |
-        bend_radius, diameter (m), wire_count, wires, sized_by}]}.
+        bend_radius, diameter (m), wire_count, wires, sized_by}], predicted: [per-wire rows]}.
+    Predicted lengths: each wire's routed length before it is drawn = the filleted length of
+        every path it runs through (tangent arcs of bend_radii / bend_radius) + its fan-out legs
+        (from the dry run) + its two stubs (connection point -> stub end): predicted_lengths
+        {wire: mm}, what routing_status reports as cut_length_mm once drawn (junctions between
+        paths have no arc, as SOLIDWORKS draws them). Converging fan legs with two bends are
+        estimated to a fraction of a mm (predicted_estimated). terminations (JSON as
+        routing_status): predicted_total {wire: mm} with both allowances.
+    variants: JSON [{name, route, plan}] other builds / positions of the same harness (each its
+        own route in the ACTIVE assembly, plan inline or a file; configurations are not
+        switched): every wire is predicted in each and compared by name with this plan ('main'):
+        variants {tolerance_mm, max_delta_mm, out_of_tolerance, deltas {wire: max - min mm}
+        (largest 40)}.
     Returns a summary: paths, diameters_mm {diameter: path count}, path_sizes {name: [mm, wires]},
     wires, placed, outside (wires with no end on the plan: e.g. a later stage), problems (a wire
     with one end off the plan, no chain of paths between its ends, a path with no wire, a fan
-    connector without a reference), probe_out."""
+    connector without a reference, a fillet that does not fit), probe_out, predicted_lengths."""
     try:
-        plan_obj = am.load_json_arg(plan, "plan")
-        rule_m = am.load_json_arg(covering_rule, "covering_rule") or []
-        if not isinstance(rule_m, list) or not all(
-                isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, (int, float)) for x in r)
-                for r in rule_m):
-            raise ValueError("covering_rule: JSON [[min_wires, outside_diameter_m], ...]")
+        plan_obj = am.load_plan_arg(plan, "plan")
+        rule_mm = _covering_rule_mm(covering_rule)
+        terms = am.load_json_arg(terminations, "terminations") if terminations.strip() else None
+        if terms is not None and not isinstance(terms, dict):
+            raise ValueError("terminations: JSON object {REF.pin | REF | '*': allowance_mm | {...}}")
+        vlist = am.load_json_arg(variants, "variants") if variants.strip() else []
+        if not isinstance(vlist, list) or not all(
+                isinstance(v, dict) and v.get("name") and v.get("route") and v.get("plan") for v in vlist):
+            raise ValueError("variants: JSON [{name, route, plan}, ...]")
+        for v in vlist:
+            if isinstance(v["plan"], str):
+                v["plan"] = am.load_plan_arg(v["plan"], f"variants.{v['name']}.plan")
+            if not isinstance(v["plan"], dict) or not v["plan"].get("paths"):
+                raise ValueError(f"variants.{v['name']}.plan needs {{paths: [...]}}")
     except (ValueError, json.JSONDecodeError) as exc:
         raise ToolError(f"plan_probe_sizes: {exc}") from exc
     if not isinstance(plan_obj, dict) or not plan_obj.get("paths"):
         raise ToolError("plan_probe_sizes: plan needs {paths: [...]} (and fan_out if the route has fans)")
-    rule_mm = [[int(n), float(d) * 1000.0] for n, d in rule_m]
     probe_out = probe_out.strip() or (
         _plan_base(plan, route, "solidpilot_route_follow").removesuffix(".followed") + ".probe.json")
+    summary = _probe_sizes(route, plan_obj, rule_mm, default_diameter, probe_out, snap_mm,
+                           max_kink_deg, terms, vlist, tolerance_mm)
+    return "COMPLETED | plan_probe_sizes | " + json.dumps(summary, separators=(",", ":"))
+
+
+def _covering_rule_mm(covering_rule: str) -> list:
+    """covering_rule JSON [[min_wires, outside_diameter_m], ...] -> [[n, mm], ...] (ValueError)."""
+    rule_m = am.load_json_arg(covering_rule, "covering_rule") or []
+    if not isinstance(rule_m, list) or not all(
+            isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, (int, float)) for x in r)
+            for r in rule_m):
+        raise ValueError("covering_rule: JSON [[min_wires, outside_diameter_m], ...]")
+    return [[int(n), float(d) * 1000.0] for n, d in rule_m]
+
+
+def _probe_sizes(route: str, plan_obj: dict, rule_mm: list, default_diameter: float, probe_out: str,
+                 snap_mm: float, max_kink_deg: float, terms: dict | None = None,
+                 vlist: list | None = None, tolerance_mm: float = 1.0,
+                 fetched: tuple | None = None) -> dict:
+    """plan_probe_sizes: sizes the plan's paths, predicts the wire lengths, writes probe_out and
+    returns the summary. fetched: (routing_status payload with the stub check, fan_out dry-run
+    joins) already read by the caller (check_plan), else read here."""
     fan_out = plan_obj.get("fan_out") or []
-    st, fans = _route_wire_ends(route, fan_out, max_kink_deg)
+    st, fans = fetched if fetched is not None else _route_wire_ends(route, fan_out, max_kink_deg)
     rj = st.get("route") or {}
     wires = [w for w in rj.get("wires") or [] if isinstance(w, dict)]
     stubs = [s for s in (rj.get("stub_check") or {}).get("stubs") or [] if isinstance(s, dict)]
@@ -3343,15 +3790,18 @@ def plan_probe_sizes(
         q.update(diameter=round(s["diameter_mm"] / 1000.0, 7), wire_count=s["wire_count"],
                  wires=s["wires"], sized_by=s["sized_by"])
         out_paths.append(q)
+    pred = _wl.predict_wire_lengths(plan_obj, wires, fan_out=fans, stubs=stubs, snap_mm=snap_mm,
+                                    terminations=terms)
     folder = os.path.dirname(os.path.abspath(probe_out))
     os.makedirs(folder, exist_ok=True)
     with open(probe_out, "w", encoding="utf-8") as fh:
-        json.dump({"route": route, "covering_rule_mm": rule_mm, "paths": out_paths}, fh, indent=1)
+        json.dump({"route": route, "covering_rule_mm": rule_mm, "paths": out_paths,
+                   "predicted": pred["wires"]}, fh, indent=1)
     diameters: dict = {}
     for s in sized["paths"]:
         key = f"{s['diameter_mm']:g}"
         diameters[key] = diameters.get(key, 0) + 1
-    problems = fan_problems + sized["problems"]
+    problems = fan_problems + sized["problems"] + [q for q in pred["problems"] if "path" in q]
     summary = {
         "route": route, "paths": len(out_paths), "diameters_mm": diameters,
         "path_sizes": {s["name"]: [round(s["diameter_mm"], 2), s["wire_count"]] for s in sized["paths"]},
@@ -3362,7 +3812,282 @@ def plan_probe_sizes(
     nf = (rj.get("stub_check") or {}).get("not_found")
     if nf:
         summary["stubs_not_found"] = nf
-    return "COMPLETED | plan_probe_sizes | " + json.dumps(summary, separators=(",", ":"))
+    summary["predicted_lengths"] = {w["name"]: w["predicted_mm"] for w in pred["wires"]}
+    if terms is not None:
+        summary["predicted_total"] = {w["name"]: w.get("predicted_total_mm") for w in pred["wires"]}
+    est = [w["name"] for w in pred["wires"] if w.get("estimated")]
+    if est:
+        summary["predicted_estimated"] = est
+    if vlist:
+        by_variant = {"main": pred}
+        for v in vlist:
+            vst, vfans = _route_wire_ends(v["route"], v["plan"].get("fan_out") or [], max_kink_deg)
+            vrj = vst.get("route") or {}
+            by_variant[str(v["name"])] = _wl.predict_wire_lengths(
+                v["plan"], [w for w in vrj.get("wires") or [] if isinstance(w, dict)], fan_out=vfans,
+                stubs=[s for s in (vrj.get("stub_check") or {}).get("stubs") or [] if isinstance(s, dict)],
+                snap_mm=snap_mm, terminations=terms)
+        vd = _wl.variant_deltas(by_variant, tolerance_mm)
+        summary["variants"] = {
+            "tolerance_mm": tolerance_mm, "max_delta_mm": vd["max_delta_mm"],
+            "out_of_tolerance": vd["out_of_tolerance"],
+            "deltas": {r["name"]: r["delta_mm"] for r in vd["wires"][:40]}}
+        missing = [r["name"] for r in vd["wires"] if r["missing_in"]]
+        if missing:
+            summary["variants"]["missing_in_some"] = missing[:40]
+    return summary
+
+
+@mcp.tool(structured_output=False)
+def check_plan(
+    route: str,
+    plan: str,
+    top_document: str = "",
+    covering_rule: str = "[]",
+    probe: Literal["grid", "live", "none"] = "grid",
+    grid_file: str = "",
+    names: str = "",
+    out_dir: str = "",
+    frame_component: str = "",
+    document: str = "",
+    frame_transform: str = "",
+    clearance: Annotated[float, Field(ge=0)] = 0.0,
+    ignore: str = "[]",
+    ignore_ends_mm: Annotated[float, Field(ge=0)] = 0.0,
+    default_diameter: Annotated[float, Field(gt=0)] = 0.006,
+    snap_mm: Annotated[float, Field(gt=0)] = 1.0,
+    max_kink_deg: Annotated[float, Field(ge=0, le=180)] = 15.0,
+    max_paths: Annotated[int, Field(ge=1)] = 24,
+    limit: Annotated[int, Field(ge=1)] = 50,
+) -> str:
+    """One call per route plan iteration (adapter-side, read-only for the model): checks a bundle
+    plan before it is drawn and answers with one compact verdict; the full results go to files.
+    The route's assembly must be ACTIVE (or named by `document`, activated first).
+    route / plan: as route_follow / plan_probe_sizes (plan inline or a .json file, the route
+    document's coordinates). The plan's shape is checked first (as route_follow), nothing else
+    runs when it is malformed.
+    1. Dry run (route_path dry_run of fan_out + paths: nothing drawn): only the problems:
+       sharp_junctions (SHARP_JUNCTION ends), no_room (paths with min_straight_mm < 0.2: corners
+       too close for their radii), cycle_count, junctions within 1 deg of max_kink_deg.
+    2. Sizes (plan_probe_sizes, reusing the dry run's fan joins): each path's diameter by
+       covering_rule (default_diameter for a path with no wire), the probe file
+       <out_dir>/<plan>.probe.json and the predicted wire lengths (in the full file).
+    3. Probe (`probe`): 'grid' (default): offline against grid_file (a saved occupancy_grid
+       JSON, see check_path_clearance(grid_file)): `clearance` = margin, ignore_ends_mm skips
+       the free (connector) ends, not junctions, frame_transform or frame_component (one read-only transform read,
+       in top_document when given) maps the plan into the grid's frame. 'live':
+       check_path_clearance(paths_file=probe file) in top_document (activated for the probe,
+       then the route's document is activated again, also after an error; empty = the route's
+       document): frame_component (the route's sub-assembly in top_document), clearance, ignore
+       (e.g. the connectors the paths end in), batches of max_paths. 'none': no probe.
+       names: JSON list of plan path names to probe only those.
+    out_dir: folder for <plan>.probe.json and <plan>.check.json (dry-run check, sizes summary,
+       full probe result); default next to the plan file (inline plans: the temp folder).
+    Returns COMPLETED | check_plan | {verdict OK | PROBLEMS, reasons, route, document,
+    dry_run {problems only}, sizes {paths, diameters_mm, problems_count, problems (first 10),
+    predicted_wires}, probe {mode, clear, worst / interferences (first 10)}, files, timings_s}."""
+    try:
+        plan_obj = am.load_plan_arg(plan, "plan")
+        rule_mm = _covering_rule_mm(covering_rule)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ToolError(f"check_plan: {exc}") from exc
+    if not isinstance(plan_obj, dict) or not plan_obj.get("paths"):
+        raise ToolError("check_plan: plan needs {paths: [...]} (and fan_out if the route has fans)")
+    plan_errors = am.validate_plan(plan_obj)
+    if plan_errors:
+        raise ToolError("check_plan: plan is malformed, nothing was checked: "
+                        + "; ".join(plan_errors[:12])
+                        + (f"; ... {len(plan_errors) - 12} more" if len(plan_errors) > 12 else ""))
+    if probe == "grid" and not os.path.isfile(grid_file.strip()):
+        raise ToolError(f"check_plan: probe='grid' needs grid_file (a saved occupancy_grid JSON): "
+                        f"'{grid_file}' is not a file (or use probe='live' / 'none')")
+    if frame_transform.strip() and frame_component.strip():
+        raise ToolError("check_plan: give frame_component or frame_transform, not both")
+    base = _plan_base(plan, route, "solidpilot_route_follow").removesuffix(".followed")
+    if out_dir.strip():
+        os.makedirs(out_dir.strip(), exist_ok=True)
+        base = os.path.join(os.path.abspath(out_dir.strip()), os.path.basename(base))
+    probe_out, check_out = base + ".probe.json", base + ".check.json"
+    timer = _StepTimer("check_plan")
+    verdict: dict = {"verdict": None, "reasons": [], "route": route}
+    full: dict = {"route": route, "plan": plan if os.path.isfile(plan.strip()) else "(inline)"}
+    route_doc = _activate_document(document, "check_plan") if document.strip() else ""
+    fan_out = plan_obj.get("fan_out") or []
+
+    with timer.step("status"):
+        _, st = _call_json("routing_status", {"route": route, "verbose": False, "check_stubs": True,
+                                              "stub_tolerance_mm": 0.05})
+    route_doc = route_doc or st.get("document") or ""
+    verdict["document"] = route_doc
+    with timer.step("dry_run"):
+        _, dry = _call_json("route_path", _route_path_params(route, dry_run=True, fan_out=fan_out,
+                                                             paths=plan_obj["paths"], max_kink_deg=max_kink_deg))
+    dcheck, clean = _dry_run_check(dry, max_kink_deg)
+    full["dry_run"] = dict(dcheck, junctions=dry.get("junctions"), cycles=dry.get("cycles"),
+                           paths=[{"name": p.get("name"), "geometry": p.get("geometry")}
+                                  for p in dry.get("paths") or [] if isinstance(p, dict)])
+    verdict["dry_run"] = {k: v for k, v in dcheck.items() if v not in (None, 0, [], False) and k != "length_mm"}
+    if not clean:
+        verdict["reasons"].append("dry run: sharp junctions, cycles or no room (see dry_run)")
+    fans = [f for f in dry.get("fan_out") or [] if isinstance(f, dict)]
+
+    with timer.step("sizes"):
+        sizes = _probe_sizes(route, plan_obj, rule_mm, default_diameter, probe_out, snap_mm,
+                             max_kink_deg, fetched=(st, fans))
+    full["sizes"] = sizes
+    verdict["sizes"] = {"paths": sizes["paths"], "diameters_mm": sizes["diameters_mm"],
+                        "problems_count": sizes["problems_count"], "problems": sizes["problems"][:10],
+                        "predicted_wires": len(sizes.get("predicted_lengths") or {})}
+    if sizes["problems_count"]:
+        verdict["reasons"].append(f"sizes: {sizes['problems_count']} problem(s) (see sizes.problems)")
+
+    if probe == "grid":
+        with timer.step("probe"):
+            xf = frame_transform.strip() or None
+            if frame_component.strip():
+                xf = _in_document(top_document, route_doc, "check_plan", full,
+                                  lambda: _component_transforms([frame_component])[frame_component]["transform"])
+            try:
+                res = _grid_probe.probe_grid(
+                    os.path.abspath(grid_file.strip()), paths_file=probe_out, names=names.strip() or None,
+                    margin=clearance, ignore_ends_mm=ignore_ends_mm, frame_transform=xf, limit=limit)
+            except (_grid_probe.GridProbeError, OSError) as exc:
+                raise ToolError(f"check_plan: grid probe: {exc}") from exc
+        full["probe"] = res
+        sm = res["summary"]
+        clear = sm["clear_count"] == sm["paths"]
+        hits = sorted(((p["name"], h) for p in res["paths"] for h in p.get("hits") or []),
+                      key=lambda ph: ph[1]["clearance_mm"])
+        verdict["probe"] = {
+            "mode": "grid", "clear": clear, "paths": sm["paths"], "clear_count": sm["clear_count"],
+            "worst": sm["worst"], "hits_total": sm["hits_total"],
+            "outside_grid_paths": sm["outside_grid_paths"],
+            "hits": [{"path": n, "kind": h["kind"], "leg": h["leg"], "at_mm": h["at_mm_along_path"],
+                      "clearance_mm": h["clearance_mm"]} for n, h in hits[:10]],
+            "errors": [{"path": p["name"], "error": p["error"]} for p in res["paths"] if p.get("error")][:10]}
+        if res.get("warnings"):
+            verdict["probe"]["warnings"] = res["warnings"]
+        if not clear:
+            verdict["reasons"].append("probe: path(s) not clear in the grid (see probe)")
+    elif probe == "live":
+        with timer.step("probe"):
+            _, pl, _note = _in_document(top_document, route_doc, "check_plan", full, lambda: _clearance_live(
+                "[]", 0.0, 0.0, "[]", "[]", clearance, ignore, False, False, limit, False, max_paths,
+                frame_component, probe_out, names))
+        full["probe"] = pl
+        clear = bool(pl.get("clear"))
+        verdict["probe"] = {
+            "mode": "live", "document": top_document.strip() or route_doc, "clear": clear,
+            "interference_count": pl.get("interference_count"),
+            "interferences": [{k: i.get(k) for k in ("component", "path_name", "path", "leg",
+                                                      "at_mm_along_path", "volume_mm3") if k in i}
+                              for i in (pl.get("interferences") or [])[:10] if isinstance(i, dict)],
+            "clearance_violations": len(pl.get("clearance_violations") or []),
+            "unswept_paths": pl.get("unswept_paths"), "ignored_hits_count": pl.get("ignored_hits_count",
+                                                                                   len(pl.get("ignored_hits") or []))}
+        if pl.get("surface_only_count"):
+            verdict["probe"]["surface_only_count"] = pl.get("surface_only_count")
+            verdict["probe"]["surface_only_warning"] = pl.get("surface_only_warning")
+        if not clear:
+            why = []
+            if pl.get("interference_count"):
+                why.append(f"{pl.get('interference_count')} interference(s)")
+            if pl.get("clearance_violations"):
+                why.append(f"{len(pl.get('clearance_violations') or [])} clearance violation(s)")
+            if pl.get("unswept_paths"):
+                why.append(f"unswept paths {pl.get('unswept_paths')}")
+            if pl.get("surface_only_count"):
+                why.append(f"{pl.get('surface_only_count')} surface-only neighbour(s) not checked "
+                           "(switch them to a solid configuration, see surface_only_warning)")
+            verdict["reasons"].append("probe: not clear in the live assembly: "
+                                      + ("; ".join(why) or "see probe"))
+    else:
+        verdict["probe"] = {"mode": "none"}
+    if full.get("switch_back_error"):
+        verdict["reasons"].append(f"could not activate the route's document again: {full['switch_back_error']}")
+    verdict["verdict"] = "PROBLEMS" if verdict["reasons"] else "OK"
+    verdict["files"] = {"probe_out": probe_out, "check": check_out}
+    verdict["timings_s"] = timer.result()
+    full["verdict"] = {k: verdict[k] for k in ("verdict", "reasons")}
+    with open(check_out, "w", encoding="utf-8") as fh:
+        json.dump(full, fh, indent=1)
+    return "COMPLETED | check_plan | " + json.dumps(verdict, separators=(",", ":"))
+
+
+def _in_document(target: str, back: str, tool: str, notes: dict, fn):
+    """fn() with `target` (title or path) active, then `back` active again (also after an error;
+    a failed switch back is recorded in notes['switch_back_error']). No target: fn() as is."""
+    if not target.strip():
+        return fn()
+    _activate_document(target, tool)
+    try:
+        return fn()
+    finally:
+        if back:
+            try:
+                _activate_document(back, tool)
+            except ToolError as exc:
+                notes["switch_back_error"] = str(exc)[:300]
+
+
+@mcp.tool(structured_output=False)
+def route_bundle_lengths(route: str, bundles: str, terminations: str = "",
+                         prior_weight: Annotated[float, Field(ge=0)] = 0.05,
+                         min_mm: Annotated[float, Field(ge=0)] = 3.0,
+                         csv_path: str = "", exclude_wires: str = "",
+                         fit_total: bool = False, refit_exact: bool | None = None,
+                         csv_note: str = "") -> str:
+    """Drawn-harness bundle lengths from a routed SOLIDWORKS Routing route (adapter-side,
+    read-only: one routing_status call). One length per bundle of the harness drawing (a 2D layout
+    tree) such that, for every wire, the sum of the bundles it passes equals its routed cut
+    length. The ACTIVE assembly holds the route.
+    route: the route sub-assembly instance (as routing_status route=). Its wires should have
+        route segments (routing_status lists segment ids); without them the lengths come from
+        the wire lengths alone (warning).
+    bundles: JSON {bundle: [wire names]}: MEMBERSHIP, a wire passes every bundle that lists it
+        (the drawing's bundles -> wires). Or {bundle: {"wires": [...], "ends": [end1, end2]}}:
+        ends are the bundle's end point names in the drawn tree (connection points / connector
+        references); with ends every wire's bundles are checked to form one path (path_check).
+    Method: (1) exact_set: route segments grouped by the set of wires through them; a bundle with
+        the same wire set takes the group's summed length (a wire's own single-wire segments at
+        each end of its route are its end leg: stub + fan-out leg). (2) end_leg: a bundle whose
+        wire set equals all the wires of a connector takes their mean end leg there (the
+        per-wire spread shows as residuals). (3) lsq: the other bundles (no matching group, or
+        several bundles with the same wire set) by least squares over the wires, minus the fixed
+        bundles, with a prior row of weight prior_weight per bundle toward its segment estimate,
+        so an under-determined system still gives sensible values.
+    terminations: as routing_status (JSON {"REF.pin" | "REF" | "*": mm | {allowance_mm, ...}}):
+        adds per wire allowance_from_mm / allowance_to_mm / total_cut_length_mm. fit_total=true
+        fits the total cut lengths (end bundles then carry the mean allowance too); default:
+        bundles carry route lengths and each wire's total is the fixed cut length to set.
+    prior_weight (default 0.05; wire rows weigh 1; 0 = no prior), min_mm (default 3: shorter or
+        negative bundles are warned, not clamped), exclude_wires (JSON list or comma list: wires
+        left out of the fit, e.g. attached to the wrong connector; still reported), refit_exact
+        (default auto: exact_set / end_leg bundles stay fixed unless that leaves a residual
+        over 1 mm while the wire lengths determine every bundle (rank == unknowns), then all
+        are re-solved with segment lengths as priors; `refit` says which; true / false force
+        it),
+        csv_path / csv_note (CSV: Kind, Name, Length_mm, Source, Wires_or_Bundles, Routed_mm,
+        SumOfBundles_mm, Residual_mm, TotalCutLength_mm).
+    Returns {route, bundles [{name, length_mm, source exact_set | end_leg | lsq | no_wire, wires,
+    end_legs_mm?, prior_mm?, segment_estimate_mm?, undetermined?}], rank, unknowns (wire lengths
+    alone fix only `rank` of the `unknowns` bundles), lsq_unknowns, wires [{name, from, to,
+    routed_mm, sum_of_bundles_mm, residual_mm, bundles, total_cut_length_mm?, excluded?}],
+    max_residual_mm, path_check, warnings, csv?}. Lengths in mm."""
+    def call(tool: str, params: dict) -> dict:
+        return _call_json(tool, params)[1]
+
+    try:
+        if exclude_wires.strip().startswith("["):
+            excl = json.loads(exclude_wires)
+        else:
+            excl = [w.strip() for w in exclude_wires.split(",") if w.strip()]
+        res = _bundle_lengths.route_bundle_lengths(
+            call, route, bundles, terminations or None, prior_weight, min_mm, csv_path, excl,
+            fit_total, refit_exact, csv_note)
+    except (ValueError, TypeError, OSError) as exc:
+        raise ToolError(f"route_bundle_lengths: {exc}") from exc
+    return "COMPLETED | route_bundle_lengths | " + json.dumps(res, separators=(",", ":"))
 
 
 @mcp.tool(structured_output=False)

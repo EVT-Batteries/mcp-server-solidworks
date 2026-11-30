@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
@@ -770,6 +771,23 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "OPEN_FAILED", $"Could not preload '{filePath}' (errors={e1}).");
                 string partTitle = partDoc.GetTitle();
+                // AddComponent5 with CurrentSelectedConfig ignores the configuration name (the
+                // instance came in on the file's active configuration): check the name here, set
+                // IComponent2.ReferencedConfiguration after the insert and read it back.
+                if (!string.IsNullOrEmpty(config))
+                {
+                    string[] cfgNames = (partDoc.GetConfigurationNames() as object[])?.Select(o => o.ToString()).ToArray() ?? new string[0];
+                    string match = cfgNames.FirstOrDefault(n => string.Equals(n, config, StringComparison.OrdinalIgnoreCase));
+                    if (match == null)
+                    {
+                        try { if (partTitle != asmTitle) _solidWorks.CloseDoc(partTitle); } catch { }
+                        int actErr0 = 0;
+                        _solidWorks.ActivateDoc3(asmTitle, false, 1 /* swDontRebuildActiveDoc */, ref actErr0);
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "CONFIGURATION_NOT_FOUND",
+                            $"'{config}' is not a configuration of {partTitle} ({string.Join(", ", cfgNames)}); nothing inserted.");
+                    }
+                    config = match;
+                }
                 int actErr = 0;
                 _solidWorks.ActivateDoc3(asmTitle, false, 1 /* swDontRebuildActiveDoc */, ref actErr);
 
@@ -803,6 +821,14 @@ namespace SolidworksExecution.Services
                     comp.Transform2 = xf;
                 }
 
+                string configWarning = null;
+                if (!string.IsNullOrEmpty(config)
+                    && !string.Equals(comp.ReferencedConfiguration, config, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { comp.ReferencedConfiguration = config; }
+                    catch (Exception ex) { configWarning = "setting the referenced configuration failed: " + ex.Message; }
+                }
+
                 // Deterministic fixed state when the caller asked for one.
                 if (fixedFlag.HasValue && comp.IsFixed() != fixedFlag.Value)
                 {
@@ -832,6 +858,14 @@ namespace SolidworksExecution.Services
                 features.Add($"fixed={comp.IsFixed()}");
                 var tj = TransformJson(comp);
                 if (tj != null) features.Add("transform=" + tj.ToString(Newtonsoft.Json.Formatting.None));
+                // Read back after the rebuild: the configuration the instance really references.
+                string applied = null;
+                try { applied = comp.ReferencedConfiguration; } catch { }
+                features.Add("applied_configuration=" + (applied ?? ""));
+                if (!string.IsNullOrEmpty(config) && configWarning == null
+                    && !string.Equals(applied, config, StringComparison.OrdinalIgnoreCase))
+                    configWarning = $"requested configuration '{config}' not applied (the instance references '{applied}')";
+                if (configWarning != null) features.Add("configuration_warning=" + configWarning);
 
                 var response = new ExecutionResponse
                 {

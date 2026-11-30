@@ -7,9 +7,10 @@
   assembly (`OpenDoc6` with `swDocASSEMBLY`), so sub-assemblies insert too. Mates referencing
   deleted geometry show as errors in "What's Wrong": delete them and fix the component
   (`place_component`).
-- **`insert_component(config=...)` is ignored**: the instance comes in on the default
-  configuration. Set it with `set_component_state(referenced_configuration=...)` and read it
-  back.
+- **A configuration passed at insertion does not stick by itself**: the instance comes in on
+  the file's active configuration. `insert_component(config=...)` checks the name against
+  `GetConfigurationNames` first, sets `ReferencedConfiguration` after the insert, rebuilds and
+  reads it back (`applied_configuration`).
 - **File paths**: `AddComponent5` returned null for a forward-slash path (`C:/dir/part.sldprt`)
   of a part that was not loaded; normalize with `Path.GetFullPath`.
 - **Nested components**: `add_mate`, `analyze_assembly(faces|edges)` and `place_component` accept
