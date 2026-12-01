@@ -263,9 +263,11 @@ namespace SolidworksExecution.Services
                 try
                 {
                     int e = 0;
+                    Profiler.Phase("ActivateDoc3");
                     _solidWorks.ActivateDoc3(asmDoc.GetTitle(), false, 1, ref e);
                     asmDoc.ClearSelection2(true);
                     bool sel = comp.Select4(false, null, false);
+                    Profiler.Phase("DeleteSelection2", "probe component");
                     bool del = sel && asmDoc.Extension.DeleteSelection2(0);
                     asmDoc.ClearSelection2(true);
                     log.Add($"probe component removed: {del}");
@@ -275,6 +277,7 @@ namespace SolidworksExecution.Services
             }
             if (probeDoc != null)
             {
+                Profiler.Phase("CloseDoc", "probe part");
                 try { _solidWorks.CloseDoc(probeDoc.GetTitle()); log.Add("probe part closed"); }
                 catch (Exception ex) { log.Add("probe part not closed: " + ex.Message); }
                 probeDoc = null;

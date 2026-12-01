@@ -284,8 +284,10 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
     `ImportFromToList` + `PmOK` 21 s, `MergePoints` 8 s (one per polyline), `ExitRoute` 4 s.
     What is left is mostly SOLIDWORKS' own work. Next, measured first: (a) a cold
     `check_plan` live with the per-body boxes (fewer neighbours should also mean fewer
-    lightweight resolves: 68 resolves took 75 s on the first call); (b) `cleanup_probe` of
-    `check_path_clearance` took 6-15 s per call; (c) the grid probe re-reads and decodes its
+    lightweight resolves: measured 35 instead of 68, but 93 s, so the first call stays ~3 min:
+    SOLIDWORKS loading); (b) `cleanup_probe` of `check_path_clearance` (`DeleteSelection2` 4.3 s
+    + `CloseDoc` 3.9 s): keeping the probe part open between calls would save ~5 s per probe;
+    (c) the grid probe re-reads and decodes its
     `grid_file` on every call (keep the decoded grid per path + modification time in the
     adapter). Measured and left: `MergePoints` after each polyline (8 s per 136 polylines, it
     joins the next polyline's snapped ends), component listings (1-2 s in a quiet session),
