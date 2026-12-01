@@ -2393,7 +2393,11 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
     with route=<one of them>, its wires (name, from/to as 'REF.pin', cut_length_mm, the route
     segments they run through, errors such as not_routed / violates_bend_radius, wire part
     number, colour, diameter_mm) and segments (id, length_mm, bend_radius_mm,
-    bundle_diameter_mm).
+    bundle_diameter_mm). route.bundle_check compares each segment's bundle_diameter_mm with the
+    bundle model plan_probe_sizes / check_plan size paths with (sqrt(F(n) * sum OD^2)):
+    {checked, max_dev_mm, max_dev_pct, beyond_verified, deviations [segments over 1 % and
+    0.02 mm]}, plus a warning when any deviates (the planned sizes are then off: tell the tool
+    maintainer the wire counts and diameters).
     Bends SOLIDWORKS does not check: its violates_bend_radius compares only the ARCS of the route
     with the wire's minimum bend radius. Where route segments meet (stub end, fan-out join,
     breakout, one bundle continuing into the next, a covering boundary) there is no arc: a wire
@@ -2457,6 +2461,7 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
         raw, pl = _call_json("routing_status", _routing_status_params(
             route, verbose, connectors, terminations, max_kink_deg, check_stubs, stub_tolerance_mm))
         pl["from_to_check"] = _from_to_check(pl, route, from_to)
+        _add_bundle_check(pl)
         if source:
             pl["terminations_source"] = source
         if compact:
@@ -2472,15 +2477,16 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
     if route.strip() and check_stubs:
         params["check_stubs"] = True
         params["stub_tolerance_mm"] = stub_tolerance_mm
-    if (compact or source) and not csv_path.strip():
+    if not csv_path.strip():
+        if not (route.strip() or compact or source):
+            return _call("routing_status", params)
         raw, pl = _call_json("routing_status", params)
+        _add_bundle_check(pl)
         if source:
             pl["terminations_source"] = source
         if compact:
             _compact_status(pl)
         return _text_with(raw, pl)
-    if not csv_path.strip():
-        return _call("routing_status", params)
     if not route.strip():
         raise ToolError("routing_status: csv_path needs route (the route sub-assembly whose wires to write).")
     previous = _read_wire_csv(compare_to) if compare_to.strip() else {}
@@ -2492,13 +2498,13 @@ def routing_status(route: str = "", verbose: bool = False, connectors: str = "",
     except (IndexError, ValueError, AttributeError) as exc:
         raise ToolError(f"routing_status: no wire table in the result to write ({exc}).") from exc
     rows, changed = _write_wire_csv(csv_path, wires, previous, csv_note)
-    if compact or source:
-        pl = _payload_of(raw)
-        if source:
-            pl["terminations_source"] = source
-        if compact:
-            _compact_status(pl)
-        text = _text_with(raw, pl)
+    pl = _payload_of(raw)
+    _add_bundle_check(pl)
+    if source:
+        pl["terminations_source"] = source
+    if compact:
+        _compact_status(pl)
+    text = _text_with(raw, pl)
     text += f" | csv={csv_path} rows={rows}"
     if compare_to.strip():
         if not previous:
@@ -2715,6 +2721,31 @@ def _from_to_check(pl: dict, route: str, from_to: str) -> dict:
     else:
         res["action"] = "none"
     return res
+
+
+def _add_bundle_check(pl: dict) -> None:
+    """routing_status payload (in place): route.bundle_check = SOLIDWORKS' segment bundle
+    diameters against the planning model (am.bundle_model_check), and a warning in
+    pl["warnings"] when a segment deviates. Before _compact_status (it needs the segment list)."""
+    rj = pl.get("route")
+    if not isinstance(rj, dict) or not isinstance(rj.get("segments"), list) \
+            or not isinstance(rj.get("wires"), list):
+        return
+    chk = am.bundle_model_check(rj["segments"], rj["wires"])
+    if not chk["checked"]:
+        return
+    if len(chk["deviations"]) > 20:
+        chk["deviations_count"] = len(chk["deviations"])
+        chk["deviations"] = sorted(chk["deviations"], key=lambda d: -abs(d["dev_pct"]))[:20]
+    rj["bundle_check"] = chk
+    if chk["deviations"]:
+        n = chk.get("deviations_count", len(chk["deviations"]))
+        warnings = pl.setdefault("warnings", [])
+        if isinstance(warnings, list):
+            warnings.append(
+                f"bundle_check: {n} segment(s) where SOLIDWORKS' bundle diameter differs from the "
+                f"planning model by more than 1 % (worst {chk['max_dev_pct']} %, "
+                f"{chk['max_dev_mm']} mm): planned path sizes and clearances are off by as much.")
 
 
 def _compact_status(pl: dict) -> None:
@@ -3787,9 +3818,17 @@ def plan_probe_sizes(
         'REF.pin' enters the plan at its connector's fan join when the plan fans that connector
         out, else at its stub end; the wire runs along the shortest chain of paths between its
         two ends.
-    covering_rule: JSON [[min_wires, outside_diameter_m], ...], e.g. [[24,0.0115],[9,0.0093],
-        [2,0.006]]: the entry with the largest min_wires <= the path's wire count applies. No
-        match: one wire keeps its own OD; several wires get 1.15*sqrt(sum OD^2).
+    covering_rule: JSON list; each entry a fixed OD [min_wires, outside_diameter_m] (meters, e.g.
+        [[24,0.0115],[9,0.0093]]) or an object in mm: {min_wires (default 2), max_bundle_mm
+        (largest bundle it takes), and one of od_mm | wall_mm (tubular: bundle + 2 x wall) |
+        self_wrap {nominal_mm, wall_mm, overlap (default 0.25)}}. Self-wrap (split braid) OD:
+        the strip (1 + overlap) * pi * nominal wound tight from the bundle surface, worst
+        diameter over the layers it makes. Applies: min_wires <= the path's wire count and the
+        bundle fits max_bundle_mm; the largest min_wires, then the smallest size wins; none big
+        enough: the largest, reported as a problem. No entry: one wire keeps its OD; several get
+        SOLIDWORKS' bundle diameter sqrt(F(n) * sum OD^2), F = 2.00 / 1.55 / 1.45 / 1.40 / 1.35
+        / 1.30 / 1.28 from 2 / 3 / 4 / 5 / 6 / 8 / 11 wires (read back from drawn routes up to
+        34 wires; routing_status bundle_check warns when a drawn route differs).
     default_diameter (m): a path that carries no wire.
     probe_out: the probe file (default next to the plan file: <name>.probe.json; inline plans go to
         the temp folder): {route, covering_rule_mm, paths: [{name, points, bend_radii |
@@ -3837,13 +3876,20 @@ def plan_probe_sizes(
 
 
 def _covering_rule_mm(covering_rule: str) -> list:
-    """covering_rule JSON [[min_wires, outside_diameter_m], ...] -> [[n, mm], ...] (ValueError)."""
-    rule_m = am.load_json_arg(covering_rule, "covering_rule") or []
-    if not isinstance(rule_m, list) or not all(
-            isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, (int, float)) for x in r)
-            for r in rule_m):
-        raise ValueError("covering_rule: JSON [[min_wires, outside_diameter_m], ...]")
-    return [[int(n), float(d) * 1000.0] for n, d in rule_m]
+    """covering_rule JSON -> normalised entries in mm (am.covering_rule_entry; ValueError).
+    A pair [min_wires, outside_diameter_m] is in meters; an object entry gives its sizes in mm."""
+    rule = am.load_json_arg(covering_rule, "covering_rule") or []
+    if not isinstance(rule, list):
+        raise ValueError("covering_rule: JSON list of [min_wires, outside_diameter_m] or objects")
+    out = []
+    for r in rule:
+        if isinstance(r, (list, tuple)):
+            if len(r) != 2 or not all(isinstance(x, (int, float)) for x in r):
+                raise ValueError("covering_rule: JSON [[min_wires, outside_diameter_m], ...]")
+            out.append({"min_wires": int(r[0]), "od_mm": float(r[1]) * 1000.0})
+        else:
+            out.append(am.covering_rule_entry(r))
+    return out
 
 
 def _probe_sizes(route: str, plan_obj: dict, rule_mm: list, default_diameter: float, probe_out: str,

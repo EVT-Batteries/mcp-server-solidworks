@@ -328,10 +328,95 @@ def test_covering_diameter_rule_and_estimates():
     )
     assert am.covering_diameter_mm(9, [], [[24, 11.5], [9, 9.3]], 6.0)[0] == 9.3
     d, how = am.covering_diameter_mm(4, [1.0] * 4, [[24, 11.5]], 6.0)
-    assert how == "bundle_estimate" and math.isclose(d, 2.3)
+    assert how == "bundle_estimate" and math.isclose(d, math.sqrt(1.45 * 4))
     assert am.covering_diameter_mm(1, [1.4], [[2, 6.0]], 6.0) == (1.4, "wire")
     assert am.covering_diameter_mm(1, [0.0], [], 6.0) == (6.0, "default")
     assert am.covering_diameter_mm(0, [], [[0, 3.0]], 6.0) == (6.0, "default")
+
+
+# Segment bundle diameters SOLIDWORKS Routing reported on drawn routes: (wire ODs, SW mm).
+_SW_BUNDLES = [
+    ([1.78] * 2, 3.5600),
+    ([1.47] * 4, 3.5400),
+    ([1.27] * 6, 3.6140),
+    ([1.47] * 10, 5.3000),
+    ([1.27] * 12, 4.9770),
+    ([1.27] * 16, 5.7470),
+    ([1.27] * 28, 7.6030),
+]
+
+
+def test_bundle_estimate_matches_solidworks():
+    for ods, sw in _SW_BUNDLES:
+        assert math.isclose(am.bundle_estimate_mm(ods), sw, abs_tol=0.002), (len(ods), sw)
+    assert am.bundle_estimate_mm([2.5]) == 2.5
+    assert am.bundle_estimate_mm([]) == 0.0
+    assert am.bundle_factor(1) == 1.0 and am.bundle_factor(7) == 1.35
+    assert am.bundle_factor(10) == 1.30 and am.bundle_factor(60) == 1.28
+    # mixed ODs use the same factor on sum OD^2
+    mixed = [1.27, 1.47, 1.47]
+    assert math.isclose(am.bundle_estimate_mm(mixed), math.sqrt(1.55 * sum(d * d for d in mixed)))
+
+
+def test_self_wrap_od_tight_spiral():
+    pair = am.self_wrap_od_mm(3.56, 9.525, 0.635)
+    assert pair["layers"] == 3 and pair["closed"]
+    assert math.isclose(pair["turns"], 2.36, abs_tol=0.01)
+    assert math.isclose(pair["od_mm"], 3.56 + 5 * 0.635, abs_tol=0.001)   # 2 + 3 layers
+    assert math.isclose(pair["od_min_mm"], 3.56 + 4 * 0.635, abs_tol=0.001)
+    full = am.self_wrap_od_mm(9.5, 9.525, 0.635)
+    assert full["layers"] == 2 and math.isclose(full["od_mm"], 9.5 + 3 * 0.635, abs_tol=0.001)
+    assert not am.self_wrap_od_mm(14.0, 9.525, 0.635)["closed"]
+
+
+def test_covering_rule_entries_and_selection():
+    small = {"min_wires": 2, "max_bundle_mm": 9.525,
+             "self_wrap": {"nominal_mm": 9.525, "wall_mm": 0.635}}
+    large = {"min_wires": 2, "max_bundle_mm": 12.7,
+             "self_wrap": {"nominal_mm": 12.7, "wall_mm": 0.635}}
+    rule = [large, small]
+    # a pair goes in the smallest size that takes it
+    d, how = am.covering_diameter_mm(2, [1.78, 1.78], rule, 6.0)
+    assert how == "covering" and math.isclose(d, 3.56 + 5 * 0.635, abs_tol=0.001)
+    # a bundle over 9.525 mm moves to the larger size
+    ods = [1.78] * 30
+    bundle = am.bundle_estimate_mm(ods)
+    assert 9.525 < bundle < 12.7
+    d, how = am.covering_diameter_mm(30, ods, rule, 6.0)
+    assert how == "covering" and d == am.self_wrap_od_mm(bundle, 12.7, 0.635)["od_mm"]
+    # too big for every size: the largest, flagged
+    d, how = am.covering_diameter_mm(60, [1.78] * 60, rule, 6.0)
+    assert how == "covering_too_small"
+    # single wires stay bare (min_wires 2)
+    assert am.covering_diameter_mm(1, [1.78], rule, 6.0) == (1.78, "wire")
+    # no OD known: sized at the entry's full size
+    d, how = am.covering_diameter_mm(3, [], rule, 6.0)
+    assert how == "covering_no_od" and d == am.self_wrap_od_mm(9.525, 9.525, 0.635)["od_mm"]
+    # tubular wall and fixed OD entries
+    assert math.isclose(am.covering_diameter_mm(2, [1.0, 1.0], [{"wall_mm": 0.5}], 6.0)[0], 3.0)
+    assert am.covering_diameter_mm(2, [1.0, 1.0], [{"od_mm": 4.2}], 6.0) == (4.2, "covering")
+    # a higher min_wires entry wins over a smaller size
+    wins = am.covering_diameter_mm(9, [1.0] * 9, [small, {"min_wires": 9, "od_mm": 8.0}], 6.0)
+    assert wins == (8.0, "covering")
+    for bad in ({"wall_mm": 1, "od_mm": 2}, {"min_wires": 2}, [1, 2, 3], "x",
+                {"self_wrap": {"nominal_mm": 0, "wall_mm": 1}}):
+        try:
+            am.covering_rule_entry(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
+
+
+def test_bundle_model_check_flags_deviations():
+    wires = [{"name": f"W{i}", "diameter_mm": 1.27, "segments": [{"id": 1}, {"id": 2}]}
+             for i in range(6)] + [{"name": "WX", "diameter_mm": None, "segments": [{"id": 3}]}]
+    segs = [{"id": 1, "bundle_diameter_mm": 3.614},     # SOLIDWORKS value for 6 x 1.27
+            {"id": 2, "bundle_diameter_mm": 3.90},      # 8 % off
+            {"id": 3, "bundle_diameter_mm": 2.0}]       # wire without OD: skipped
+    chk = am.bundle_model_check(segs, wires)
+    assert chk["checked"] == 2 and chk["skipped"] == 1
+    assert [d["segment"] for d in chk["deviations"]] == [2]
+    assert chk["max_dev_pct"] > 7 and chk["beyond_verified"] == 0
 
 
 def test_batches():

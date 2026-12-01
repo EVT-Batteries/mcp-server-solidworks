@@ -307,3 +307,22 @@ def test_route_follow_reports_step_timings(monkeypatch, tmp_path):
     with pytest.raises(ToolError, match="failed in step dry_run .*timings_s="):
         server._TOOL_FUNCS["route_follow"](route="Harness_1-Top-1", plan=str(plan_file),
                                            reimport=False, draw=False)
+
+
+def test_routing_status_bundle_check_warns_and_survives_compact():
+    wires = [{"name": f"W{i}", "diameter_mm": 1.27, "segments": [{"id": 1}, {"id": 2}]}
+             for i in range(6)]
+    pl = {"route": {"wires": wires, "segments": [
+        {"id": 1, "bundle_diameter_mm": 3.614}, {"id": 2, "bundle_diameter_mm": 3.9}]}}
+    server._add_bundle_check(pl)
+    server._compact_status(pl)
+    chk = pl["route"]["bundle_check"]
+    assert chk["checked"] == 2 and len(chk["deviations"]) == 1
+    assert "segments_count" in pl["route"]
+    assert any("bundle_check: 1 segment" in w for w in pl["warnings"])
+    clean = {"route": {"wires": wires, "segments": [{"id": 1, "bundle_diameter_mm": 3.614}]}}
+    server._add_bundle_check(clean)
+    assert "warnings" not in clean and clean["route"]["bundle_check"]["deviations"] == []
+    empty = {"route": {"wires": [], "segments": []}}
+    server._add_bundle_check(empty)
+    assert "bundle_check" not in empty["route"]

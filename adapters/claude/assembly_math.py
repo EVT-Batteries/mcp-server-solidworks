@@ -516,30 +516,186 @@ def follow_plan(
     return out, moves
 
 
+def covering_rule_entry(entry) -> dict:
+    """One covering rule entry as a dict (ValueError when malformed).
+    [min_wires, od_mm] -> {"min_wires", "od_mm"} (fixed outside diameter). A dict may give
+    min_wires (default 2), max_bundle_mm (largest bundle diameter the covering takes; the
+    smallest fitting entry wins) and exactly one of: od_mm (fixed OD), wall_mm (tubular sleeve:
+    bundle + 2 x wall) or self_wrap {nominal_mm, wall_mm, overlap (default 0.25)} (split braid
+    wrapped round the bundle: see self_wrap_od_mm)."""
+    if isinstance(entry, (list, tuple)):
+        if len(entry) != 2 or not all(isinstance(x, (int, float)) for x in entry):
+            raise ValueError(f"covering rule entry {entry!r}: [min_wires, od_mm]")
+        return {"min_wires": int(entry[0]), "od_mm": float(entry[1])}
+    if not isinstance(entry, dict):
+        raise ValueError(f"covering rule entry {entry!r}: list or object")
+    kinds = [k for k in ("od_mm", "wall_mm", "self_wrap") if entry.get(k) is not None]
+    if len(kinds) != 1:
+        raise ValueError(f"covering rule entry {entry!r}: exactly one of od_mm, wall_mm, self_wrap")
+    out = {"min_wires": int(entry.get("min_wires", 2))}
+    if entry.get("max_bundle_mm") is not None:
+        out["max_bundle_mm"] = float(entry["max_bundle_mm"])
+    if kinds[0] == "self_wrap":
+        sw = entry["self_wrap"]
+        if not isinstance(sw, dict) or not all(
+                isinstance(sw.get(k), (int, float)) and sw[k] > 0 for k in ("nominal_mm", "wall_mm")):
+            raise ValueError(f"covering rule entry {entry!r}: self_wrap {{nominal_mm, wall_mm, overlap}}")
+        out["self_wrap"] = {"nominal_mm": float(sw["nominal_mm"]), "wall_mm": float(sw["wall_mm"]),
+                            "overlap": float(sw.get("overlap", 0.25))}
+    else:
+        out[kinds[0]] = float(entry[kinds[0]])
+    for k in ("name", "part_number"):
+        if entry.get(k):
+            out[k] = str(entry[k])
+    return out
+
+
+def self_wrap_od_mm(bundle_mm: float, nominal_mm: float, wall_mm: float,
+                    overlap: float = 0.25) -> dict:
+    """Outside diameter of a split self-wrapping braid round a bundle, modelled as a strip of
+    width (1 + overlap) * pi * nominal_mm (the edge overlap at nominal size) wound tightly as a
+    spiral from the bundle surface, each turn 2 * wall_mm larger.
+    Returns {turns, layers (most layers anywhere round the bundle), od_mm (worst diameter: the
+    layers on two opposite sides), od_min_mm, closed (False: under one turn, the wrap gapes)}.
+    The model assumes the braid lies tight on an under-filled bundle; a braid that keeps a looser
+    roll is larger (towards the full-fill OD)."""
+    d, t = float(bundle_mm), float(wall_mm)
+    width = (1.0 + overlap) * math.pi * nominal_mm
+    a, b = math.pi * t, math.pi * d
+    turns = (-b + math.sqrt(b * b + 4.0 * a * width)) / (2.0 * a)
+    k = math.floor(turns + 1e-9)
+    frac = turns - k
+    if frac < 1e-9:
+        od_max = d + 2.0 * k * t
+    else:
+        od_max = d + t * (2 * k + 2 if frac > 0.5 else 2 * k + 1)
+    return {"turns": round(turns, 3), "layers": k + (1 if frac >= 1e-9 else 0),
+            "od_mm": round(od_max, 3), "od_min_mm": round(d + 2.0 * k * t, 3),
+            "closed": turns >= 1.0}
+
+
+def covered_od_mm(entry: dict, bundle_mm: float) -> float:
+    """Outside diameter (mm) of a normalised covering rule entry over a bundle of bundle_mm."""
+    if "od_mm" in entry:
+        return entry["od_mm"]
+    if "wall_mm" in entry:
+        return bundle_mm + 2.0 * entry["wall_mm"]
+    sw = entry["self_wrap"]
+    return self_wrap_od_mm(bundle_mm, sw["nominal_mm"], sw["wall_mm"], sw["overlap"])["od_mm"]
+
+
 def covering_diameter_mm(
     count: int, wire_ods_mm: list, rule: list, default_mm: float
 ) -> tuple[float, str]:
     """The outside diameter (mm) of a bundle of `count` wires and how it was chosen.
-    rule: [[min_wires, od_mm], ...]: the entry with the largest min_wires <= count applies
-    ("covering"). No match: one wire keeps its own OD ("wire"); several wires get the bundle
-    estimate 1.15 * sqrt(sum OD^2) ("bundle_estimate"). No wire, or no OD known: default_mm
-    ("default")."""
+    rule: entries as covering_rule_entry takes ([min_wires, od_mm] or dicts). An entry applies
+    when min_wires <= count and the bundle fits its max_bundle_mm; among those the largest
+    min_wires, then the smallest max_bundle_mm wins ("covering"). Entries that match by count
+    but are all too small for the bundle: the largest is used ("covering_too_small"). An entry
+    that sizes from the bundle (wall_mm, self_wrap) with no wire OD known uses its max_bundle_mm
+    or nominal size as the bundle ("covering_no_od"). No entry: one wire keeps its own OD
+    ("wire"); several wires get bundle_estimate_mm ("bundle_estimate"). No wire, or no OD
+    known: default_mm ("default")."""
     if count <= 0:
         return default_mm, "default"
-    match = [r for r in rule if r[0] <= count]
-    if match:
-        return float(max(match, key=lambda r: r[0])[1]), "covering"
     ods = [d for d in wire_ods_mm if d and d > 0]
-    if not ods:
+    bundle = None
+    if ods:
+        bundle = float(ods[0]) if count == 1 else bundle_estimate_mm(ods)
+    entries = [covering_rule_entry(e) for e in rule]
+    by_count = [e for e in entries if e["min_wires"] <= count]
+    if by_count:
+        def size(e):
+            return e.get("max_bundle_mm", math.inf)
+        fits = [e for e in by_count if bundle is None or bundle <= size(e) + 1e-6]
+        how = "covering"
+        if fits:
+            top = max(e["min_wires"] for e in fits)
+            entry = min((e for e in fits if e["min_wires"] == top), key=size)
+        else:
+            entry, how = max(by_count, key=size), "covering_too_small"
+        if bundle is None and "od_mm" not in entry:
+            nominal = entry.get("max_bundle_mm") or (entry.get("self_wrap") or {}).get("nominal_mm")
+            if nominal is None:
+                return default_mm, "default"
+            return covered_od_mm(entry, nominal), "covering_no_od"
+        return covered_od_mm(entry, bundle if bundle is not None else 0.0), how
+    if bundle is None:
         return default_mm, "default"
-    if count == 1:
-        return float(ods[0]), "wire"
-    return bundle_estimate_mm(ods), "bundle_estimate"
+    return bundle, ("wire" if count == 1 else "bundle_estimate")
+
+
+# SOLIDWORKS Routing's segment bundle diameter (IElectricalRouteProperty.BundleDiameter):
+# D^2 = F(n) * sum(OD^2) for n >= 2 wires, a single wire is its own OD. F(n) read back from
+# drawn routes (n = 2..34, uniform and mixed ODs; F constant per n to 1e-4). Each tuple:
+# (smallest wire count the factor applies to, F). Above 34 wires F = 1.28 is an extrapolation:
+# routing_status's bundle_check reports any segment where SOLIDWORKS differs.
+BUNDLE_FACTORS = ((2, 2.00), (3, 1.55), (4, 1.45), (5, 1.40), (6, 1.35), (8, 1.30), (11, 1.28))
+BUNDLE_FACTORS_VERIFIED_MAX_WIRES = 34
+
+
+def bundle_factor(count: int) -> float:
+    """F(n) of BUNDLE_FACTORS (1.0 for a single wire)."""
+    f = 1.0
+    for n, value in BUNDLE_FACTORS:
+        if count >= n:
+            f = value
+    return f
 
 
 def bundle_estimate_mm(wire_ods_mm: list) -> float:
-    """Rough outside diameter of loose wires laid together: 1.15 * sqrt(sum OD^2)."""
-    return 1.15 * math.sqrt(sum(d * d for d in wire_ods_mm if d and d > 0))
+    """Outside diameter of the wires of one route segment as SOLIDWORKS Routing computes it:
+    sqrt(F(n) * sum OD^2) (BUNDLE_FACTORS); one wire: its OD."""
+    ods = [d for d in wire_ods_mm if d and d > 0]
+    if not ods:
+        return 0.0
+    if len(ods) == 1:
+        return float(ods[0])
+    return math.sqrt(bundle_factor(len(ods)) * sum(d * d for d in ods))
+
+
+def bundle_model_check(segments: list, wires: list, tol_pct: float = 1.0,
+                       tol_mm: float = 0.02) -> dict:
+    """Compare SOLIDWORKS' segment bundle diameters (routing_status route.segments
+    bundle_diameter_mm) with bundle_estimate_mm of the wires through each segment (route.wires
+    segments, diameter_mm). A segment deviates when |SW - model| exceeds both tol_mm and tol_pct.
+    Segments whose wires lack an OD are skipped. Returns {checked, skipped, max_dev_mm,
+    max_dev_pct, beyond_verified (segments with more wires than the factors were read back for),
+    deviations: [{segment, wires_count, sw_mm, model_mm, dev_mm, dev_pct}]}."""
+    od = {w.get("name"): w.get("diameter_mm") for w in wires if isinstance(w, dict)}
+    through: dict = {}
+    for w in wires:
+        if not isinstance(w, dict):
+            continue
+        for s in w.get("segments") or []:
+            sid = s.get("id") if isinstance(s, dict) else s
+            through.setdefault(str(sid), []).append(w.get("name"))
+    out = {"checked": 0, "skipped": 0, "max_dev_mm": 0.0, "max_dev_pct": 0.0,
+           "beyond_verified": 0, "deviations": []}
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        sw = seg.get("bundle_diameter_mm")
+        names = through.get(str(seg.get("id")), [])
+        ods = [od.get(n) for n in names]
+        if not sw or not names or not all(isinstance(x, (int, float)) and x > 0 for x in ods):
+            out["skipped"] += 1
+            continue
+        model = bundle_estimate_mm(ods)
+        dev = float(sw) - model
+        pct = 100.0 * dev / model if model else 0.0
+        out["checked"] += 1
+        if len(ods) > BUNDLE_FACTORS_VERIFIED_MAX_WIRES:
+            out["beyond_verified"] += 1
+        if abs(dev) > abs(out["max_dev_mm"]):
+            out["max_dev_mm"] = round(dev, 4)
+        if abs(pct) > abs(out["max_dev_pct"]):
+            out["max_dev_pct"] = round(pct, 3)
+        if abs(dev) > tol_mm and abs(pct) > tol_pct:
+            out["deviations"].append({"segment": seg.get("id"), "wires_count": len(ods),
+                                      "sw_mm": round(float(sw), 4), "model_mm": round(model, 4),
+                                      "dev_mm": round(dev, 4), "dev_pct": round(pct, 2)})
+    return out
 
 
 def _polyline_length(points) -> float:
@@ -700,6 +856,10 @@ def size_paths_by_wire_sets(
         dia, how = covering_diameter_mm(len(ws), ods, rule, default_mm)
         if not ws:
             problems.append({"path": names[pi], "problem": "carries no wire"})
+        elif how == "covering_too_small":
+            problems.append({"path": names[pi], "problem": (
+                f"bundle {bundle_estimate_mm(ods):.2f} mm exceeds every covering_rule size for "
+                f"{len(ws)} wires: sized with the largest")})
         out_paths.append(
             {
                 "name": names[pi],
