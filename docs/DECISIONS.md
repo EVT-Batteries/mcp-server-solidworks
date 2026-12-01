@@ -25,3 +25,9 @@ Unreviewed (taken by the agent without the user; confirm or reverse):
   touches the SolidWorks worker); `waiting_on_dialog` reports "open N s (first seen ...)"
   instead of "since N s", and a prompt of the same kind that comes back counts from its new
   start; no SOLIDWORKS event sink in the out-of-process server (TODO.md item 21).
+- 2026-12-01, speed rounds 3-4: `check_plan(probe='live')` ignores the route's own drawn cable by
+  default (`ignore_own_route=True`, its hits stay in `ignored_hits`); `check_interference`
+  finds neighbours by the boxes of a multi-body target's solid bodies (falls back to the
+  component box when a body box is not inside it); `route_path` draws with
+  `DisplayWhenAdded` / `EnableGraphicsUpdate` off and redraws the view once after (gain
+  unproven beyond ~10-20 %); `ISldWorks.CommandInProgress` not used (no measurable gain).

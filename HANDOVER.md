@@ -49,6 +49,8 @@ Not yet exercised live: the draw path of `route_path` kink checks (`SHARP_JUNCTI
 Busy gate at 20 s; `create_3d_path` with inference, automatic relations and snaps off; the default
 budgets and limits (`time_budget_s` 60, `max_paths` 24, `max_kink_deg` 15, concentric span 8 mm,
 counts-only results); refuse rather than guess; adapter-side `.xlsx` reading without openpyxl.
+Speed rounds 3-4 (2026-12-01): `ignore_own_route` on by default, per-body neighbour boxes, draw
+without display updates.
 
 ### Speed work: rounds 3 and 4 in the working tree
 

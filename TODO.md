@@ -298,5 +298,20 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
     only through an in-process add-in: sunk by this out-of-process server, every event is a
     blocking cross-process call into its STA thread (an `OnIdleNotify` sink would stall the
     SOLIDWORKS UI whenever the server computes).
+22b. **Routing help follow-ups** (reference `api-lessons-routing.md`, last section).
+    - `routing_status`: read `swSlackPercentage` and the route's slack custom property and warn
+      when non-zero (it inflates `GetCuttingLength`).
+    - Test whether `InsertConnectionPoint(EndLengthAdjustment=...)` is the electrical
+      "Additional internal wire length" (no property on `IConnectionPointFeatureData`: set at
+      creation only); report it per connection point if readable.
+    - Test `IWire.From/ToComponentReference` / `From/ToPinReference` setters on a mismatched wire
+      (instead of a re-import), `InsertRoutePoint` with a planar face selected, and
+      `swAutomaticallyAddDimensionToRouteStubs` for stubs that follow a moved connector.
+    - Coverings made through the API cannot be covering parts ("Appear in drawing"), so
+      interference ignores them: optional tool building temporary covered-OD solids along the
+      covered segments for a final `check_interference`.
+    - Segment Fixed Length: GUI constraint only, and the native code (`rtFixedLengthRouteSegment
+      Helper`) changes spline control points (error `NotFlexible` otherwise): no use on
+      line-and-arc routes; keep plan-based equal lengths.
 22. **Upstream.** The tools are generic (no project, company or user names in the code). Consider
     proposing them to `eyfel/mcp-server-solidworks` (AGPL-3.0; upstream also asks for a CLA).

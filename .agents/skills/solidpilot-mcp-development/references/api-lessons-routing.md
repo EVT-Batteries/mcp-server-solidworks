@@ -234,7 +234,10 @@ GUI behaviour the help documents, mapped to the API. Untested items say so; test
   Change Route Diameter and Route through / Rotate / Unhook Clip are GUI only.
 - **Segment fixed length**: `IRouteProperty.GetFixedLength` / `SetFixedLength` act only on
   segments constrained to a fixed length in the GUI (right-click, adjacent segments of one
-  branch). Distinct from the Fixed Length Covering (GUI only).
+  branch). Distinct from the Fixed Length Covering (GUI only). The routing code (native C++,
+  `sldroutingdveu.dll`, exported names `rtFixedLengthRouteSegmentHelper::iIsModifiableSpline`,
+  `sgFixedLengthSplineControlPointData`) reaches the length by moving spline control points;
+  `swSetRouteFixedLengthError_NotFlexible` = 2: line-and-arc segments cannot take it.
 - **Guidelines**: `IAutoRoute` shows, selects, merges and converts guidelines to routes; the
   GUI's Join and Follow Routing Path (guidelines along a user sketch `Routing_path n`) have no API.
 - **Coverings**: `ICovering` has Name, PartNumber, OuterDiameter and Color only: no thickness (a
