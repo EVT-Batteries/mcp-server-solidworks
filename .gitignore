@@ -12,6 +12,8 @@
 !SKILL.md
 !TODO.md
 !HANDOVER.md
+!HANDOVER_LOG.md
+!docs/DECISIONS.md
 # Skill references are public docs like SKILL.md
 !.agents/skills/**/references/*.md
 

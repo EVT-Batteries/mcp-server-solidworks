@@ -1,57 +1,84 @@
 # Handover: SolidPilot fork (harness-routing tools)
 
-Compacted 2026-11-30 from 575 lines. Full pre-compaction text (session-by-session history, per-session
-test numbers): `git show a209439:HANDOVER.md`.
+Live snapshot of 2026-11-30 (the text before this rewrite: `git show ac4f3d8:HANDOVER.md`; the
+session-by-session history before the first compaction: `git show a209439:HANDOVER.md`). This file
+stays project-agnostic like the code (no design, workspace, company or user names).
 
-What the fork added, known limits and the ranked next-improvement list: [`TODO.md`](TODO.md)
-("Added", "Known limits", "Next improvements"). Development rules, build steps and API lessons:
-[`.agents/skills/solidpilot-mcp-development/SKILL.md`](.agents/skills/solidpilot-mcp-development/SKILL.md).
-This file holds only the current state, decisions, open items not yet in TODO.md and resume pointers.
+- What the fork added, known limits and the ranked next-improvement list: [`TODO.md`](TODO.md)
+  ("Added", "Known limits", "Next improvements").
+- Development rules, build steps and API lessons:
+  [`.agents/skills/solidpilot-mcp-development/SKILL.md`](.agents/skills/solidpilot-mcp-development/SKILL.md).
+- Decisions (one user decision, five unreviewed agent decisions): [`docs/DECISIONS.md`](docs/DECISIONS.md).
+- Live test results already passed: [`HANDOVER_LOG.md`](HANDOVER_LOG.md) (archive: grep it).
 
-## Current state
+## Current State
+
+Branch `feature/sw-routing-addin`, HEAD `ac4f3d8`; working tree: this handover rewrite only (the
+user commits). SOLIDWORKS 2026 SP5.2.
 
 Tools built and live-tested (details in TODO.md "Added" and in each tool's description in
-`tool-schemas.json`):
-
-- Routing import and drawing: `import_from_to(replaces, configurations)`, `route_path` (`dry_run`,
-  `paths`, `fan_out` with smooth / turn / concentric / converge legs, kink limits, `wire_paths`),
-  `route_follow` (re-route after a mechanical change; `reimport` + `draw`), `route_covering`,
-  `routing_status` (segments, stubs, terminations, kinks, `from_to_check`), `add_routing_point`,
-  `make_routing_clip`, `flatten_route`, `route_drawing`.
-- Per-cavity connectors: `connector_cavities` (read-only), `add_connector_pins`.
-- Clash and planning: `check_path_clearance`, `check_interference` (multi-body, surface-only
-  warnings), `occupancy_grid`, `find_corridor`, `plan_probe_sizes`.
-- Assembly work: `component_status` (region filter, box cache), `set_component_state`,
-  `place_component(world_transform | world_offset, configurations)`, `seat_on_stud`,
-  `delete_components`, `check_rebuild` (sub-features, route hints), `save_document(documents=[...])`,
-  `screenshot(focus, isolate)`.
-- Infrastructure: busy gate (`SOLIDWORKS_BUSY` after 20 s), timeout recovery by operation id
-  (`GET /api/tool/result/{operationId}`), stale-instance attach (`AttachPreferred`, `attachedPid`),
-  face cache keyed on `GetUpdateStamp()`.
+`tool-schemas.json`): routing import and drawing (`import_from_to`, `route_path`, `route_follow`,
+`route_covering`, `routing_status`, `add_routing_point`, `make_routing_clip`, `flatten_route`,
+`route_drawing`, `route_bundle_lengths`); per-cavity connectors (`connector_cavities`,
+`add_connector_pins`); clash and planning (`check_plan`, `check_path_clearance`,
+`check_interference`, `occupancy_grid`, `find_corridor`, `plan_probe_sizes`); assembly work
+(`component_status`, `set_component_state`, `place_component`, `seat_on_stud`,
+`insert_component`, `delete_components`, `check_rebuild`, `save_document`, `screenshot`); jobs and
+monitoring (`start_job`, `job_status`, `sw_activity`, `answer_dialog`, `ensure_ready`);
+infrastructure (busy gate `SOLIDWORKS_BUSY` after 20 s, timeout recovery by operation id
+`GET /api/tool/result/{operationId}`, stale-instance attach `AttachPreferred` / `attachedPid`,
+face cache keyed on `GetUpdateStamp()`).
 
 Offline checks last run: 75 pytest passing (contract sync, plan validation and fillet geometry,
 corridor smoke test).
-Not yet exercised live: `route_follow` with `reimport` / `draw` as one call (its steps are the tools
-the replaced client drivers called), the draw path of `route_path` kink checks (`SHARP_JUNCTION`).
+`route_follow` with `reimport` + `draw` as one call runs live through `start_job` (4.5 to 19 min
+per configuration on a 40-wire harness with four configurations, each run writing its
+`status_path` file). Not verified on those runs: that the replaced route raises no save prompt, and
+`max_follow_move` (both under "Still to run live").
+Not yet exercised live: the draw path of `route_path` kink checks (`SHARP_JUNCTION`).
 
-## Decisions
+## Active / Blocked
 
-| Date | Decision | By |
-|---|---|---|
-| 2026-11-18 | No SOLIDWORKS 2D flatten for harness drawings for now: `CreateFlattenRoute(drawingOption=true)` throws before the first table when connectors belong to the parent assembly, and moving the connectors into the route sub-assembly did not help (no API parameter for the 2022+ "external connectors" option). 2D drawings come from the ECAD layout, built from the 3D route data. `flatten_route` / `route_drawing` stay as tools (flat-vs-3D length check, quick drawing). | user |
+### Unreviewed decisions (confirm or reverse; `docs/DECISIONS.md`)
 
-Unreviewed (taken by the agent without the user; confirm or reverse):
+Busy gate at 20 s; `create_3d_path` with inference, automatic relations and snaps off; the default
+budgets and limits (`time_budget_s` 60, `max_paths` 24, `max_kink_deg` 15, concentric span 8 mm,
+counts-only results); refuse rather than guess; adapter-side `.xlsx` reading without openpyxl.
 
-- Busy gate: a call that cannot start within 20 s fails with `SOLIDWORKS_BUSY`.
-- `create_3d_path` draws with sketch inference, automatic relations and snaps off.
-- Defaults: `check_interference` / `component_status` `time_budget_s` 60; `check_path_clearance`
-  `max_paths` 24; `route_path` / `routing_status` `max_kink_deg` 15; concentric span 8 mm;
-  counts-only results by default for `check_rebuild`, `save_document`, `routing_status`.
-- `check_path_clearance` and `route_path` refuse rather than guess (`SELECTION_FAILED`,
-  `WRONG_DOCUMENT`, `END_NOT_ON_ROUTE`, `SHARP_JUNCTION`, `INVALID_PARAMETER` above `max_paths`).
-- Adapter-side `.xlsx` reading with the standard library (no openpyxl dependency).
+### Fixed offline after the 2026-11-30 live run: recheck after an MCP restart
 
-## Open items (not already in TODO.md)
+- `route_bundle_lengths`: refit is automatic (fixed exact bundles left 26 mm on a wire when the
+  route had a segment no drawn bundle matched; the refit gives 0.05 mm).
+- `routing_status(terminations_table)`: entries keep allowance / strip only, other columns via
+  terminations_columns keep (every column of a wide table was copied into each entry).
+- `check_plan` live: the reason names the cause (surface-only neighbours were reported as
+  "interference or unswept path").
+- grid probe `ignore_ends_mm`: only at free path ends (a short link between two junctions was
+  skipped whole and reported not clear).
+- plans stored per configuration (`{configurations: {name: plan}}`): `<file>#<name>`.
+
+### Still to run live (they change the model: on a local copy, on a real connector move)
+
+- an empty covering export on a route with detached stubs names `wires_without_path`;
+- check `route_follow(route=<route>, plan=<plan.json>, reimport=False, draw=False, max_follow_move=0.001,
+      document=<route doc title>)` on a route whose connector was moved a few mm -> stopped_by_max_follow_move
+      'after the follow step', nothing drawn; `document` in the summary. With document='Nonexistent.SLDASM' ->
+      ToolError "not open", no other call.
+- check `route_follow(..., reimport=True, draw=True, from_to=..., cable_library=..., max_follow_move=0.001)` with a
+      moved connector -> stopped 'before the re-import (nothing changed)': route unchanged (routing_status
+      same route name, no coverings file rewritten).
+- check Save-prompt check (C# TODO 12 + auto_answer), ONLY on the LOCAL CAD copy, with the route changed but
+      unsaved (e.g. a route_path draw not saved): `start_job(tool='import_from_to', args='{"from_to":...,
+      "cable_library":...,"replaces":"<route>","route_wires":false}', document='<top>', auto_answer=
+      '[{"contains":"Save changes to","button":"No"},{"contains":"Save Modified Documents","button":"Don\'t Save"},
+      {"contains":"Discard changes in assembly","button":"Discard changes in assembly"}]')`. Expected with the
+      C# fix: no dialog at all -> answered=[], result has closed_without_saving [{document: <route>.SLDASM,
+      had_unsaved_changes: true}], deleted_files includes the old route, no "still open" warning; afterwards Tools >
+      Options > External References "Don't prompt to save read-only referenced documents" back to its old value;
+      old route file not rewritten (deleted, not modified). If a prompt does show, answered lists the click. Watch
+      with sw_activity meanwhile. Do NOT save the top. Then: a route still in edit mode is not made read-only and the result warns.
+
+### Open items (not already in TODO.md)
 
 Routing and lengths:
 
@@ -124,50 +151,23 @@ Part and sketch tools:
   connector blocks, dimensions instead of notes, connector tables beside their connectors, formboard
   sheet split.
 
-## Live verification (SOLIDWORKS 2026 SP5.2)
+## Next Steps
 
-Passed live: `ensure_ready` attached_pid; `sw_activity` (title, CPU, ui_responding, dialogs, the
-progress dialog of a long open read while it ran, PNG grab); `answer_dialog` no match (nothing
-clicked); `insert_component(config)` (applied, unknown name refused with the list, none = the
-file's active one); `start_job(document, auto_answer)` (unknown document refused, nothing
-started); `routing_status` segments on every wire and `terminations_table` with auto matching
-(by part file); `plan_probe_sizes` predicted_lengths equal to the drawn cut lengths (0.01 mm, so
-cut_length includes the stubs); `check_plan` probe none and live (switches back to the route
-document; 6 paths, 328 neighbours, ~4.5 min on a ~1400-component top); `occupancy_grid` +
-`check_path_clearance(grid_file)` (4 paths in ms); `route_bundle_lengths` against a hand solve.
+1. Read this file, then `TODO.md` "Next improvements" (ranked) and the skill for build and test steps.
+2. Rebuild the execution server per the skill; commit the rebuilt `bin/Debug` files with the source.
+3. Pick from "Open items": the most used by the workspace skills is the equal-length service loop
+   (TODO.md item 9) / target-length solve, then `as_branches` + `bundles`, then `edit_sketch_entities`.
+4. Run the offline pytest suite (contract sync) before handing over; `git grep` the fork for project,
+   company and user names before every commit.
 
-Fixed after the live run, offline-tested, recheck after an MCP restart:
-- `route_bundle_lengths`: refit is automatic (fixed exact bundles left 26 mm on a wire when the
-  route had a segment no drawn bundle matched; the refit gives 0.05 mm).
-- `routing_status(terminations_table)`: entries keep allowance / strip only, other columns via
-  terminations_columns keep (every column of a wide table was copied into each entry).
-- `check_plan` live: the reason names the cause (surface-only neighbours were reported as
-  "interference or unswept path").
-- grid probe `ignore_ends_mm`: only at free path ends (a short link between two junctions was
-  skipped whole and reported not clear).
-- plans stored per configuration (`{configurations: {name: plan}}`): `<file>#<name>`.
+## Active Watchouts
 
-Still to run (they change the model: on a local copy, on a real connector move):
-- an empty covering export on a route with detached stubs names `wires_without_path`;
-- check `route_follow(route=<route>, plan=<plan.json>, reimport=False, draw=False, max_follow_move=0.001,
-      document=<route doc title>)` on a route whose connector was moved a few mm -> stopped_by_max_follow_move
-      'after the follow step', nothing drawn; `document` in the summary. With document='Nonexistent.SLDASM' ->
-      ToolError "not open", no other call.
-- check `route_follow(..., reimport=True, draw=True, from_to=..., cable_library=..., max_follow_move=0.001)` with a
-      moved connector -> stopped 'before the re-import (nothing changed)': route unchanged (routing_status
-      same route name, no coverings file rewritten).
-- check Save-prompt check (C# TODO 12 + auto_answer), ONLY on the LOCAL CAD copy, with the route changed but
-      unsaved (e.g. a route_path draw not saved): `start_job(tool='import_from_to', args='{"from_to":...,
-      "cable_library":...,"replaces":"<route>","route_wires":false}', document='<top>', auto_answer=
-      '[{"contains":"Save changes to","button":"No"},{"contains":"Save Modified Documents","button":"Don\'t Save"},
-      {"contains":"Discard changes in assembly","button":"Discard changes in assembly"}]')`. Expected with the
-      C# fix: no dialog at all -> answered=[], result has closed_without_saving [{document: <route>.SLDASM,
-      had_unsaved_changes: true}], deleted_files includes the old route, no "still open" warning; afterwards Tools >
-      Options > External References "Don't prompt to save read-only referenced documents" back to its old value;
-      old route file not rewritten (deleted, not modified). If a prompt does show, answered lists the click. Watch
-      with sw_activity meanwhile. Do NOT save the top. Then: a route still in edit mode is not made read-only and the result warns.
+- **The live checks above change the model: run them only on a local copy**, never on released
+  CAD, and do not save the top assembly during the save-prompt check.
+- **Project-agnostic**: `git grep` the fork for project, company and user names before every
+  commit; commit the rebuilt `bin/Debug` files with the source. The user commits.
 
-## Lessons worth keeping (also check the skill before re-deriving)
+### API lessons worth keeping (also check the skill before re-deriving)
 
 - Flatten: `CreateFlattenRoute(drawingOption=false)` works (returns 0; 1-4 are errors), saves the route
   assembly in the flat configuration; a drawing view must be created while the route assembly SHOWS
@@ -210,12 +210,3 @@ Still to run (they change the model: on a local copy, on a real connector move):
   rebuild); its `GetParents` omits the point sketch.
 - `check_interference` on a multi-solid Routing tube measures body to body; `IMeasure` on the component
   gave 151.5 mm for two bundles 0.04 mm apart.
-
-## Resume
-
-1. Read this file, then `TODO.md` "Next improvements" (ranked) and the skill for build and test steps.
-2. Rebuild the execution server per the skill; commit the rebuilt `bin/Debug` files with the source.
-3. Pick from "Open items": the most used by the workspace skills is the equal-length service loop
-   (TODO.md item 9) / target-length solve, then `as_branches` + `bundles`, then `edit_sketch_entities`.
-4. Run the offline pytest suite (contract sync) before handing over; `git grep` the fork for project,
-   company and user names before every commit.
