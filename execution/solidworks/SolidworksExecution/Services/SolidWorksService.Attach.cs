@@ -41,7 +41,8 @@ namespace SolidworksExecution.Services
             {
                 int faces = ClearFaceCache();
                 ClearOccupancyCaches(out int boxes, out int tess);
-                ExecLog.Write($"SolidWorks PID changed ({_cachedSwPid} -> {pid}): cleared caches (faces={faces}, boxes={boxes}, tess={tess})");
+                int cps = ClearConnectionPointsCache();
+                ExecLog.Write($"SolidWorks PID changed ({_cachedSwPid} -> {pid}): cleared caches (faces={faces}, boxes={boxes}, tess={tess}, connection points={cps})");
             }
             _cachedSwPid = pid;
         }

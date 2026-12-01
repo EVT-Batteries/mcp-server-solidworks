@@ -82,11 +82,17 @@ namespace SolidworksExecution.Services
                 }
 
                 // The documents to inspect: the active one, then every distinct loaded component document.
-                Profiler.Phase("GetComponents");
                 var docs = new List<KeyValuePair<IModelDoc2, string>> { new KeyValuePair<IModelDoc2, string>(top, "") };
                 var notLoaded = new JArray();
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SafePath(top) };
-                object[] comps = recursive && top is IAssemblyDoc asm ? asm.GetComponents(false) as object[] : null;
+                bool byDocuments = false;
+                if (recursive && !verbose && top is IAssemblyDoc fa)
+                {
+                    Profiler.Phase("list_documents_fast");
+                    byDocuments = TryListLoadedDocuments(top, fa, docs, seen, notLoaded);
+                }
+                Profiler.Phase(byDocuments ? null : "GetComponents");
+                object[] comps = recursive && !byDocuments && top is IAssemblyDoc asm ? asm.GetComponents(false) as object[] : null;
                 Profiler.Phase("list_documents");
                 if (comps != null)
                 {
@@ -121,18 +127,28 @@ namespace SolidworksExecution.Services
                 Profiler.Phase("whats_wrong").Count = docs.Count;
                 var report = new JArray();
                 int errors = 0, warnings = 0;
+                Dictionary<string, string> firstInstances = null;
                 foreach (var kv in docs)
                 {
                     JArray items;
                     using (Profiler.Tally("WhatsWrong")) items = WhatsWrong(kv.Key, includeWarnings, ref errors, ref warnings);
                     if (items.Count == 0) continue;
+                    string path = SafePath(kv.Key);
                     var dj = new JObject
                     {
                         ["document"] = kv.Key.GetTitle(),
-                        ["path"] = SafePath(kv.Key),
+                        ["path"] = path,
                         ["items"] = items,
                     };
-                    if (!string.IsNullOrEmpty(kv.Value)) dj["first_instance"] = kv.Value;
+                    string first = kv.Value;
+                    if (first == null && top is IAssemblyDoc ia)
+                    {
+                        // Listed by documents: find one instance only for a document with problems.
+                        using (Profiler.Span("first_instances"))
+                            if (firstInstances == null) firstInstances = FirstInstanceByFile(ia);
+                        firstInstances.TryGetValue(path, out first);
+                    }
+                    if (!string.IsNullOrEmpty(first)) dj["first_instance"] = first;
                     report.Add(dj);
                 }
 
@@ -168,6 +184,7 @@ namespace SolidworksExecution.Services
                         result["hint"] = light + " lightweight component(s) were not checked: pass resolve_lightweight=true to load and check them"
                             + (verbose ? "." : " (verbose=true lists them).");
                 }
+                if (recursive && top is IAssemblyDoc) result["listed_by"] = byDocuments ? "documents" : "components";
                 result["rebuild"] = !rebuild ? "none" : force ? "forced (all levels; every loaded reference is now modified)" : "out-of-date features only";
                 if (resolvedLight > 0) result["lightweight_resolved"] = resolvedLight;
 
@@ -327,6 +344,56 @@ namespace SolidworksExecution.Services
                 try { sub = sub.GetNextSubFeature() as IFeature; } catch { sub = null; }
             }
             return list;
+        }
+
+        // check_rebuild's listing without walking the components (measured on a 1,559-component
+        // assembly: 0.6 s instead of 17 s, same 14 documents, same lightweight count): the loaded
+        // documents are the open ones among the top's dependencies, and SOLIDWORKS counts the
+        // lightweight components. Returns false, adding nothing, when a component needs its own
+        // report: a dependency file is missing, or a component is unloaded for another reason than
+        // suppression (reason 2). The caller then walks the components.
+        private bool TryListLoadedDocuments(IModelDoc2 top, IAssemblyDoc asm,
+            List<KeyValuePair<IModelDoc2, string>> docs, HashSet<string> seen, JArray notLoaded)
+        {
+            try
+            {
+                if (asm.HasUnloadedComponents())
+                {
+                    asm.GetUnloadedComponentNames(out object paths, out object cfgs, out object reasons, out object types);
+                    var rs = reasons as int[] ?? (reasons as object[])?.Select(r => Convert.ToInt32(r)).ToArray();
+                    if (rs == null || rs.Any(r => r != 2)) return false;
+                }
+                if (!(top.GetDependencies2(true, true, false) is string[] deps)) return false;
+                var found = new List<IModelDoc2>();
+                var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 1; i < deps.Length; i += 2)
+                {
+                    string f = deps[i];
+                    if (string.IsNullOrEmpty(f) || !files.Add(f)) continue;
+                    if (!System.IO.File.Exists(f)) return false;
+                    if (_solidWorks.GetOpenDocumentByName(f) is IModelDoc2 d) found.Add(d);
+                }
+                int light = asm.GetLightWeightComponentCount();
+                foreach (var d in found)
+                    if (seen.Add(SafePath(d))) docs.Add(new KeyValuePair<IModelDoc2, string>(d, null));
+                for (int i = 0; i < light; i++) notLoaded.Add(new JObject { ["reason"] = "lightweight" });
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // File path -> instance path of the first component that uses it (one component walk).
+        private static Dictionary<string, string> FirstInstanceByFile(IAssemblyDoc asm)
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (asm.GetComponents(false) is object[] comps)
+                foreach (var o in comps)
+                {
+                    if (!(o is IComponent2 c) || SafeSuppression(c) == 0) continue;
+                    string p = SafeComponentPath(c);
+                    if (!string.IsNullOrEmpty(p) && !map.ContainsKey(p)) map[p] = ComponentPath(c);
+                }
+            return map;
         }
 
         private static string SafePath(IModelDoc2 d)

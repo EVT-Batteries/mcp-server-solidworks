@@ -366,7 +366,9 @@ namespace SolidworksExecution.Services
                         v[0] * R[1] + v[1] * R[4] + v[2] * R[7] + T[1],
                         v[0] * R[2] + v[1] * R[5] + v[2] * R[8] + T[2],
                     };
-                    var bends = WireBends(er, wireObjs, maxKinkDeg, Map);
+                    ISketch routeSketch = null;
+                    try { routeSketch = RouteSketchOf(routeAsm as IModelDoc2); } catch { }
+                    var bends = WireBends(er, wireObjs, maxKinkDeg, Map, routeSketch);
                     var perWire = bends["per_wire"] as JObject;
                     bends.Remove("per_wire");
                     foreach (var wj in wires.OfType<JObject>())
@@ -843,9 +845,14 @@ namespace SolidworksExecution.Services
         // The route feature (Route1) of a route sub-assembly, in the context of the top assembly.
         // The 3D sketch of a route sub-assembly, read through the component (route-assembly
         // coordinates = top coordinates: the route sits at the identity), without editing it.
-        private static ISketch RouteSketchOf(IComponent2 routeComp)
+        private static ISketch RouteSketchOf(IComponent2 routeComp) => ProfileSketchFrom(routeComp.FirstFeature() as IFeature);
+
+        // The same sketch read through the route document. Its segments are the objects that
+        // IElectricalRoute.GetSketchSegments returns (those read through the component are not).
+        private static ISketch RouteSketchOf(IModelDoc2 routeDoc) => ProfileSketchFrom(routeDoc?.FirstFeature() as IFeature);
+
+        private static ISketch ProfileSketchFrom(IFeature f)
         {
-            var f = routeComp.FirstFeature() as IFeature;
             while (f != null)
             {
                 string t = "";
@@ -888,14 +895,11 @@ namespace SolidworksExecution.Services
         private static List<double[]> SketchPointsOf(ISketch sk)
         {
             var list = new List<double[]>();
-            void Add(ISketchPoint sp) { if (sp != null) list.Add(new[] { sp.X, sp.Y, sp.Z }); }
-            if (!(sk?.GetSketchSegments() is object[] segs)) return list;
-            foreach (var o in segs)
+            if (sk == null) return list;
+            foreach (var seg in ReadSketchSegments(sk))
             {
-                var seg = o as ISketchSegment;
-                if (seg == null || seg.ConstructionGeometry) continue;
-                if (seg is ISketchLine ln) { Add(ln.GetStartPoint2() as ISketchPoint); Add(ln.GetEndPoint2() as ISketchPoint); }
-                else if (seg is ISketchArc arc) { Add(arc.GetStartPoint2() as ISketchPoint); Add(arc.GetEndPoint2() as ISketchPoint); }
+                if (seg.Construction || seg.Kind < 0) continue;
+                list.Add(seg.Start); list.Add(seg.End);
             }
             return list;
         }
@@ -906,15 +910,12 @@ namespace SolidworksExecution.Services
         private static List<double[]> FilletCornersOf(ISketch sk)
         {
             var list = new List<double[]>();
-            if (!(sk?.GetSketchSegments() is object[] segs)) return list;
-            foreach (var o in segs)
+            if (sk == null) return list;
+            foreach (var seg in ReadSketchSegments(sk))
             {
-                if (!(o is ISketchArc arc) || ((ISketchSegment)arc).ConstructionGeometry) continue;
-                var s = arc.GetStartPoint2() as ISketchPoint;
-                var e = arc.GetEndPoint2() as ISketchPoint;
-                var c = arc.GetCenterPoint2() as ISketchPoint;
-                if (s == null || e == null || c == null) continue;
-                double[] a = { s.X - c.X, s.Y - c.Y, s.Z - c.Z }, b = { e.X - c.X, e.Y - c.Y, e.Z - c.Z };
+                if (seg.Kind != 1 || seg.Construction) continue;
+                double[] s = seg.Start, e = seg.End, c = seg.Center;
+                double[] a = { s[0] - c[0], s[1] - c[1], s[2] - c[2] }, b = { e[0] - c[0], e[1] - c[1], e[2] - c[2] };
                 double r = Math.Sqrt(Dot(a, a));
                 if (r < 1e-9) continue;
                 double cos = Math.Max(-1.0, Math.Min(1.0, Dot(a, b) / (r * Math.Sqrt(Dot(b, b)))));
@@ -922,7 +923,7 @@ namespace SolidworksExecution.Services
                 if (half < 1e-6 || half > Math.PI / 2 - 1e-3) continue;
                 double[] bis = Unit(new[] { a[0] + b[0], a[1] + b[1], a[2] + b[2] });
                 double d = r / Math.Cos(half);
-                list.Add(new[] { c.X + bis[0] * d, c.Y + bis[1] * d, c.Z + bis[2] * d });
+                list.Add(new[] { c[0] + bis[0] * d, c[1] + bis[1] * d, c[2] + bis[2] * d });
             }
             return list;
         }
@@ -933,38 +934,37 @@ namespace SolidworksExecution.Services
             var segs = new JArray();
             var ends = new Dictionary<string, (double[] p, int n)>();
             double total = 0;
-            void AddEnd(ISketchPoint sp)
+            void AddEnd(double[] pt)
             {
-                if (sp == null) return;
-                var pt = new[] { sp.X, sp.Y, sp.Z };
+                if (pt == null) return;
                 string key = $"{Math.Round(pt[0], 6)},{Math.Round(pt[1], 6)},{Math.Round(pt[2], 6)}";
                 ends[key] = ends.TryGetValue(key, out var e) ? (e.p, e.n + 1) : (pt, 1);
             }
-            JArray P(ISketchPoint sp) => sp == null ? null : new JArray(Math.Round(sp.X, 6), Math.Round(sp.Y, 6), Math.Round(sp.Z, 6));
-            if (sk?.GetSketchSegments() is object[] ss)
-                foreach (var s in ss)
+            JArray P(double[] pt) => pt == null ? null : new JArray(Math.Round(pt[0], 6), Math.Round(pt[1], 6), Math.Round(pt[2], 6));
+            if (sk != null)
+                foreach (var seg in ReadSketchSegments(sk))
                 {
-                    var seg = s as ISketchSegment;
-                    if (seg == null) continue;
-                    bool constr = false;
-                    try { constr = seg.ConstructionGeometry; } catch { }
+                    bool constr = seg.Construction;
+                    // A line's length is its end distance; arcs and other types ask SOLIDWORKS
+                    // (an arc's sweep can exceed 180 deg, which its ends alone do not show).
                     double len = 0;
-                    try { len = seg.GetLength(); } catch { }
+                    if (seg.Kind == 0) len = Dist(seg.Start, seg.End);
+                    else try { len = ((ISketchSegment)seg.Obj).GetLength(); } catch { }
                     var sj = new JObject { ["length_mm"] = Math.Round(len * 1000.0, 3) };
-                    if (seg is ISketchLine ln)
+                    if (seg.Kind == 0)
                     {
                         sj["kind"] = "line";
-                        sj["start"] = P(ln.GetStartPoint2() as ISketchPoint);
-                        sj["end"] = P(ln.GetEndPoint2() as ISketchPoint);
-                        if (!constr) { AddEnd(ln.GetStartPoint2() as ISketchPoint); AddEnd(ln.GetEndPoint2() as ISketchPoint); }
+                        sj["start"] = P(seg.Start);
+                        sj["end"] = P(seg.End);
+                        if (!constr) { AddEnd(seg.Start); AddEnd(seg.End); }
                     }
-                    else if (seg is ISketchArc arc)
+                    else if (seg.Kind == 1)
                     {
                         sj["kind"] = "arc";
-                        sj["start"] = P(arc.GetStartPoint2() as ISketchPoint);
-                        sj["end"] = P(arc.GetEndPoint2() as ISketchPoint);
-                        try { sj["radius_mm"] = Math.Round(arc.GetRadius() * 1000.0, 3); } catch { }
-                        if (!constr) { AddEnd(arc.GetStartPoint2() as ISketchPoint); AddEnd(arc.GetEndPoint2() as ISketchPoint); }
+                        sj["start"] = P(seg.Start);
+                        sj["end"] = P(seg.End);
+                        sj["radius_mm"] = Math.Round(seg.Radius * 1000.0, 3);
+                        if (!constr) { AddEnd(seg.Start); AddEnd(seg.End); }
                     }
                     else sj["kind"] = "other";
                     if (constr) sj["construction"] = true;

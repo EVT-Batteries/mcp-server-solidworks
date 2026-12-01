@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
+using SolidworksExecution.Infrastructure;
 using SolidworksExecution.Models;
 
 namespace SolidworksExecution.Services
@@ -344,6 +345,50 @@ namespace SolidworksExecution.Services
             return list;
         }
 
+        // Connection points per part document, kept while the same document object has the same
+        // update stamp. Reading them walks the part's feature tree (two calls per feature, ~7 per
+        // point): 0.5-1.6 s per connector, and one redraw reads the same connectors dozens of times
+        // (fan-outs, stub checks, status). Part coordinates only: ConnectorPointsWorld maps them with
+        // the component's transform on every call, so a moved connector is always placed right.
+        private sealed class ConnectionPointsEntry
+        {
+            public IModelDoc2 Doc;
+            public int Stamp;
+            public List<JObject> Points;
+            public DateTime LastUsed;
+        }
+
+        private const int ConnectionPointsParts = 64;
+        private static readonly Dictionary<string, ConnectionPointsEntry> _connectionPoints =
+            new Dictionary<string, ConnectionPointsEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private static int ClearConnectionPointsCache()
+        {
+            int n = _connectionPoints.Count;
+            _connectionPoints.Clear();
+            return n;
+        }
+
+        // ConnectionPointsOf through the cache. The list is shared: callers must not change it.
+        private static List<JObject> ConnectionPointsCached(IModelDoc2 partDoc)
+        {
+            string key = SafePath(partDoc);
+            int stamp = -1;
+            try { stamp = partDoc.GetUpdateStamp(); } catch { }
+            if (stamp != -1 && _connectionPoints.TryGetValue(key, out var e) && ReferenceEquals(e.Doc, partDoc) && e.Stamp == stamp)
+            {
+                using (Profiler.Tally("connection_points_cached")) e.LastUsed = DateTime.UtcNow;
+                return e.Points;
+            }
+            List<JObject> cps;
+            using (Profiler.Tally("connection_points_read")) cps = ConnectionPointsOf(partDoc);
+            if (stamp == -1) return cps;
+            if (_connectionPoints.Count >= ConnectionPointsParts && !_connectionPoints.ContainsKey(key))
+                _connectionPoints.Remove(_connectionPoints.OrderBy(kv => kv.Value.LastUsed).First().Key);
+            _connectionPoints[key] = new ConnectionPointsEntry { Doc = partDoc, Stamp = stamp, Points = cps, LastUsed = DateTime.UtcNow };
+            return cps;
+        }
+
         // A component's connection points in the coordinates of the assembly that holds the
         // component tree (row vectors: world = p R + T, IComponent2.Transform2), with the stub end
         // (location + stub along the direction): where a route branch to that cavity starts.
@@ -353,7 +398,7 @@ namespace SolidworksExecution.Services
             try { string rf = comp.ComponentReference; if (!string.IsNullOrEmpty(rf)) o["reference"] = rf; } catch { }
             var md = comp.GetModelDoc2() as IModelDoc2;
             if (md == null) { o["error"] = "not loaded (lightweight or suppressed): resolve it"; return o; }
-            var cps = ConnectionPointsOf(md);
+            var cps = ConnectionPointsCached(md);
             if (cps.Count == 0) return null;
             double[] R = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, T = { 0, 0, 0 };
             try

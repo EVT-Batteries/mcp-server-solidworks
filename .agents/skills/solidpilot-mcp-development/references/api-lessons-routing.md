@@ -29,6 +29,15 @@ Code: `Services/SolidWorksService.Routing.cs` (and `RouteBends.cs`, `RouteCoveri
   on disk at once. For read-only work, read the route sketch through the route component
   instead: walk its features (and sub-features) for the `3DProfileFeature` and take
   `GetSpecificFeature2()` as `ISketch`. Its coordinates are top coordinates.
+- **Read route sketches in bulk** (`SketchRead.cs`): `ISketch.GetLines2(1)` (12 doubles per
+  line: 6 header values, start, end) and `GetArcs2()` (16: header, start, end, centre,
+  direction) return every line / arc in one call, in `GetSketchSegments` order, bit-identical to
+  `GetStartPoint2().X/Y/Z` (656 segments: 0.03 s instead of 18-37 s). `ReadSketchSegments`
+  matches them to the segment objects by `GetType()` and keeps `ConstructionGeometry` per
+  segment; a single segment reads one point per call with the old array getters
+  (`ISketchLine.GetStartPoint()`). The segments that `IElectricalRoute.GetSketchSegments(id)`
+  returns are the same objects as those of the sketch read through the route DOCUMENT
+  (`routeComp.GetModelDoc2()`), not through the component.
 - Resolve every component before reading or editing routes: large-assembly mode keeps 1000+
   components lightweight even with `OpenDoc7` LightWeight false, and a lightweight connector
   cannot be resolved by the wires' Component Reference (Edit Wires shows "'From' or 'To'

@@ -13,9 +13,9 @@ stays project-agnostic like the code (no design, workspace, company or user name
 
 ## Current State
 
-Branch `feature/sw-routing-addin`, HEAD `027edf8` (profiling mode); working tree: two
-enumeration speed-ups (`ComponentPath` via `Name2`, `check_rebuild` lightweight count), built
-into `bin/Debug` and run live. SOLIDWORKS 2026 SP5.2.
+Branch `feature/sw-routing-addin`, HEAD `61fe758` (enumeration speed-ups); working tree: bulk
+route-sketch reads, connection-point cache, `check_rebuild` by documents, built into `bin/Debug`
+and run live. SOLIDWORKS 2026 SP5.2.
 
 Tools built and live-tested (details in TODO.md "Added" and in each tool's description in
 `tool-schemas.json`): routing import and drawing (`import_from_to`, `route_path`, `route_follow`,
@@ -35,8 +35,9 @@ fillet geometry, corridor smoke test, profiler and summary); the C# sources comp
 C# 7.3 into a scratch folder (no MSBuild run, `bin/` and `obj/` untouched).
 `route_follow` with `reimport` + `draw` as one call runs live through `start_job` (4.5 to 19 min
 per configuration on a 40-wire harness with four configurations, each run writing its
-`status_path` file). Not verified on those runs: that the replaced route raises no save prompt, and
-`max_follow_move` (both under "Still to run live").
+`status_path` file). A 50-wire refresh with `max_follow_move` 0.0005 ran three times on a local
+copy (2026-12-01): no prompt (`answered: []`), not stopped. Not verified yet: a stop by
+`max_follow_move` (under "Still to run live").
 Not yet exercised live: the draw path of `route_path` kink checks (`SHARP_JUNCTION`).
 
 ## Active / Blocked
@@ -47,15 +48,19 @@ Busy gate at 20 s; `create_3d_path` with inference, automatic relations and snap
 budgets and limits (`time_budget_s` 60, `max_paths` 24, `max_kink_deg` 15, concentric span 8 mm,
 counts-only results); refuse rather than guess; adapter-side `.xlsx` reading without openpyxl.
 
-### Speed work: profiling mode live, first fixes in the working tree
+### Speed work: second round in the working tree
 
-Profiling mode built and run live (2026-12-01): one JSONL line per call with spans and tallies,
-`job_status` prints `step=` / `server=... phase=...`, `profile_summary.py` tables; `(unattributed)`
-small except `close_document`. How: skill `references/build-and-test.md` ("Profiling a
-session"). The benchmark's measured costs and the next fixes are in TODO.md item 21; re-measure
-each fix with the same benchmark. The two fixes in the working tree change no result (same
-paths, counts and JSON). The profiling choices are listed as unreviewed in `docs/DECISIONS.md`
-(2026-12-01).
+Profiling mode (skill `references/build-and-test.md`, "Profiling a session") measured a 50-wire
+`route_follow(reimport, draw)` with its harness open alone, on a local copy: 582 s before, 298 s
+after this round (same moves, dry run, cut lengths cell by cell, coverings, kinks). `check_rebuild`
+of a 1,559-component top: 15.8 s -> 3.4 s, same JSON plus `listed_by`. What changed and what is
+left: TODO.md item 21; API facts behind it: `references/api-lessons-routing.md` ("Read route
+sketches in bulk"). Not exercised live: `check_rebuild`'s fallback walk (missing file, unloaded
+for another reason than suppression) and `first_instance` on a document with problems in the
+document listing. One SOLIDWORKS behaviour seen: a wire whose two ends sit on the same connector
+came back `mismatched_from_pin` / `mismatched_to_pin` in two of three identical re-imports
+(lengths unchanged): read `status.with_errors` after every `route_follow`. The profiling choices
+are listed as unreviewed in `docs/DECISIONS.md` (2026-12-01).
 
 ### Fixed offline after the 2026-11-30 live run: recheck after an MCP restart
 

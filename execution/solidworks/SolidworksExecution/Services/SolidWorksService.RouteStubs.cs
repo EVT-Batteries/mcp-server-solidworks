@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
+using SolidworksExecution.Infrastructure;
 
 namespace SolidworksExecution.Services
 {
@@ -36,34 +37,19 @@ namespace SolidworksExecution.Services
                 { R = a.Take(9).ToArray(); T = new[] { a[9], a[10], a[11] }; }
             }
             catch { }
-            var pts = new List<double[]>();
-            void AddPt(ISketchPoint sp)
-            {
-                if (sp == null) return;
-                pts.Add(new[]
-                {
-                    sp.X * R[0] + sp.Y * R[3] + sp.Z * R[6] + T[0],
-                    sp.X * R[1] + sp.Y * R[4] + sp.Z * R[7] + T[1],
-                    sp.X * R[2] + sp.Y * R[5] + sp.Z * R[8] + T[2],
-                });
-            }
             var sk = RouteSketchOf(routeComp);
-            if (sk?.GetSketchSegments() is object[] ss)
-                foreach (var s in ss)
-                {
-                    var seg = s as ISketchSegment;
-                    if (seg == null) continue;
-                    bool constr = false;
-                    try { constr = seg.ConstructionGeometry; } catch { }
-                    if (constr) continue;
-                    if (seg is ISketchLine ln) { AddPt(ln.GetStartPoint2() as ISketchPoint); AddPt(ln.GetEndPoint2() as ISketchPoint); }
-                    else if (seg is ISketchArc arc) { AddPt(arc.GetStartPoint2() as ISketchPoint); AddPt(arc.GetEndPoint2() as ISketchPoint); }
-                }
+            var pts = SketchPointsOf(sk).Select(p => new[]
+            {
+                p[0] * R[0] + p[1] * R[3] + p[2] * R[6] + T[0],
+                p[0] * R[1] + p[1] * R[4] + p[2] * R[7] + T[1],
+                p[0] * R[2] + p[1] * R[5] + p[2] * R[8] + T[2],
+            }).ToList();
             if (sk == null) o["error"] = "route sketch not found";
 
             var stubs = new JArray();
             var detached = new JArray();
             var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Profiler.Phase("stub_connectors");
             if (asm.GetComponents(false) is object[] all)
                 foreach (var co in all)
                 {

@@ -124,6 +124,7 @@
     <Compile Include="Services\SolidWorksService.RoutingClip.cs" />
     <Compile Include="Services\SolidWorksService.RouteBends.cs" />
     <Compile Include="Services\SolidWorksService.RouteStubs.cs" />
+    <Compile Include="Services\SolidWorksService.SketchRead.cs" />
     <Compile Include="Services\SolidWorksService.FaceFilter.cs" />
     <Compile Include="Services\SolidWorksService.FaceCache.cs" />
     <Compile Include="Services\SolidWorksService.RouteCovering.cs" />

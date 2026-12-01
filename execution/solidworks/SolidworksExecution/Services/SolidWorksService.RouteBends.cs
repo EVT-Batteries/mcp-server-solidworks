@@ -4,6 +4,7 @@ using System.Linq;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.SWRoutingLib;
+using SolidworksExecution.Infrastructure;
 
 namespace SolidworksExecution.Services
 {
@@ -28,40 +29,6 @@ namespace SolidworksExecution.Services
         // node into its own segment: 0 when the second continues the first straight on.
         private static double KinkDeg(double[] tA, double[] tB) =>
             Math.Acos(Math.Max(-1.0, Math.Min(1.0, -Dot(tA, tB)))) * 180.0 / Math.PI;
-
-        // The two ends of a sketch line or arc, each with the unit tangent pointing from that end into
-        // the segment. Arcs: the part of the chord perpendicular to the radius (route fillets sweep
-        // less than 180 deg). Null for other segment types.
-        private static List<Tuple<double[], double[]>> SegmentEnds(ISketchSegment seg)
-        {
-            double[] P(ISketchPoint sp) => sp == null ? null : new[] { sp.X, sp.Y, sp.Z };
-            if (seg is ISketchLine ln)
-            {
-                var a = P(ln.GetStartPoint2() as ISketchPoint);
-                var b = P(ln.GetEndPoint2() as ISketchPoint);
-                if (a == null || b == null || Dist(a, b) < 1e-12) return null;
-                return new List<Tuple<double[], double[]>>
-                {
-                    Tuple.Create(a, Unit(Sub(b, a))),
-                    Tuple.Create(b, Unit(Sub(a, b))),
-                };
-            }
-            if (seg is ISketchArc arc)
-            {
-                var a = P(arc.GetStartPoint2() as ISketchPoint);
-                var b = P(arc.GetEndPoint2() as ISketchPoint);
-                var c = P(arc.GetCenterPoint2() as ISketchPoint);
-                if (a == null || b == null || c == null) return null;
-                double[] Tan(double[] p, double[] q)
-                {
-                    double[] rad = Unit(Sub(p, c));
-                    double[] chord = Sub(q, p);
-                    return Unit(Sub(chord, Scale(rad, Dot(chord, rad))));
-                }
-                return new List<Tuple<double[], double[]>> { Tuple.Create(a, Tan(a, b)), Tuple.Create(b, Tan(b, a)) };
-            }
-            return null;
-        }
 
         private static List<List<int>> GroupPoints(List<double[]> pts, double tol)
         {
@@ -88,16 +55,20 @@ namespace SolidworksExecution.Services
             public int Unsupported;
         }
 
-        private static RouteChain ChainOf(int id, object sketchSegments)
+        // index: the route sketch's segments read in bulk (SketchSegIndex); a segment not in it is
+        // read on its own.
+        private static RouteChain ChainOf(int id, object sketchSegments, Dictionary<object, SketchSeg> index)
         {
             var ch = new RouteChain { Id = id };
             var ends = new List<Tuple<double[], double[]>>();
             if (sketchSegments is object[] ss)
                 foreach (var o in ss)
                 {
-                    var seg = o as ISketchSegment;
-                    if (seg == null) continue;
-                    if (seg is ISketchArc arc) { try { ch.MinArcRadius = Math.Min(ch.MinArcRadius, arc.GetRadius()); } catch { } }
+                    if (!(o is ISketchSegment)) continue;
+                    SketchSeg seg;
+                    if (index == null || !index.TryGetValue(o, out seg))
+                        using (Profiler.Tally("segment_not_in_bulk_read")) seg = ReadSegment(o);
+                    if (seg.Kind == 1 && seg.Center != null) ch.MinArcRadius = Math.Min(ch.MinArcRadius, seg.Radius);
                     var e = SegmentEnds(seg);
                     if (e == null) { ch.Unsupported++; continue; }
                     ends.AddRange(e);
@@ -114,16 +85,20 @@ namespace SolidworksExecution.Services
         // where two of its segments meet) with the kink there; the wires and nodes whose kink exceeds
         // maxKinkDeg. Must run while the route component is edited (IElectricalRoute readable).
         // map: route-sketch point -> assembly coordinates (for at_mm).
-        private static JObject WireBends(IElectricalRoute er, IEnumerable<IWire> wires, double maxKinkDeg, Func<double[], double[]> map)
+        // routeSketch: the route's 3D sketch (null = every segment read on its own).
+        private static JObject WireBends(IElectricalRoute er, IEnumerable<IWire> wires, double maxKinkDeg, Func<double[], double[]> map,
+                                         ISketch routeSketch = null)
         {
             var chains = new Dictionary<int, RouteChain>();
+            Dictionary<object, SketchSeg> index = null;
+            try { if (routeSketch != null) index = SketchSegIndex(routeSketch); } catch { index = null; }
             RouteChain Chain(int id)
             {
                 if (!chains.TryGetValue(id, out var c))
                 {
                     object ss = null;
                     try { ss = er.GetSketchSegments(id); } catch { }
-                    c = ChainOf(id, ss);
+                    c = ChainOf(id, ss, index);
                     chains[id] = c;
                 }
                 return c;
@@ -192,14 +167,10 @@ namespace SolidworksExecution.Services
                                             double maxKinkDeg, List<string> violations)
         {
             var pts = new List<double[]>(); var tans = new List<double[]>(); var labels = new List<string>(); var own = new List<int>();
-            if (sk?.GetSketchSegments() is object[] ss)
-                foreach (var o in ss)
+            if (sk != null)
+                foreach (var seg in ReadSketchSegments(sk))
                 {
-                    var seg = o as ISketchSegment;
-                    if (seg == null) continue;
-                    bool constr = false;
-                    try { constr = seg.ConstructionGeometry; } catch { }
-                    if (constr) continue;
+                    if (seg.Construction) continue;
                     var e = SegmentEnds(seg);
                     if (e == null) continue;
                     foreach (var x in e) { pts.Add(x.Item1); tans.Add(x.Item2); labels.Add("route"); own.Add(-1); }
@@ -629,13 +600,10 @@ namespace SolidworksExecution.Services
 
             if (includeSketch && sk != null)
             {
-                if (sk.GetSketchSegments() is object[] segs)
                 {
-                    foreach (var o in segs)
+                    foreach (var seg in ReadSketchSegments(sk))
                     {
-                        var seg = o as ISketchSegment;
-                        if (seg == null) continue;
-                        try { if (seg.ConstructionGeometry) continue; } catch { }
+                        if (seg.Construction) continue;
                         var ends = SegmentEnds(seg);
                         if (ends == null || ends.Count < 2) continue;
                         int u = FindNode(ends[0].Item1);

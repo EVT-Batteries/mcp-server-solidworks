@@ -258,32 +258,29 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
     (`sw_activity`) by itself; `route_follow` `timings_s` could add an open-document count if a
     cheap server call reports it.
 21. **Speed on large assemblies** (C#; measure each with the profiling mode before and after,
-    `references/build-and-test.md` "Profiling a session"). Measured on a 1,559-component top
-    assembly (1,432 lightweight): every cross-process call costs 2-5 ms per component, so a whole
-    listing costs seconds per call kind. `GetComponents(false)` alone took 15.8 s in
-    `check_rebuild` (right after `EditRebuild3`), the `o is IComponent2` cast of each element
-    (a `QueryInterface` per object) about 5 ms more each, `GetSuppression2` 2 ms, `GetModelDoc2`
-    3 ms. Done: `ComponentPath` returns `Name2` when it holds the full path (equal to the parent
-    walk on every component; `component_status` of the whole assembly 58.8 -> 13.9 s);
-    `check_rebuild` counts lightweight components without reading their paths (42.6 -> 32 s).
-    Next for `check_rebuild`: loaded documents from `ISldWorks.GetDocuments` and the lightweight
-    count from `IAssemblyDoc.GetLightWeightComponentCount`, the per-component walk only for
-    `verbose` or to find missing files (check that a missing file still shows). `routing_status`
-    `stub_check` (about 5 s per call, three or four calls per `route_follow`) reads
-    `ComponentReference` of every component: cache the reference -> component table per
-    (assembly, update stamp). Candidates read from the code, largest
-    expected gain first: (a) one component table per call or per (assembly, `GetUpdateStamp()`):
-    `FindComponentByName` calls `GetComponents(true)` once per name, `routing_status` lists the
-    route assemblies with `GetModelDoc2` on every component on every call and lists all
-    components again for `check_stubs`, `import_from_to` lists them three times; (b)
-    `routing_status(route=...)` without the route-assembly list unless asked; (c)
-    `ISldWorks.CommandInProgress = true` around a call (documented to speed up out-of-process
-    call sequences; reset in `finally`, check that prompts still show); (d) `route_path` lists
-    the route sketch's segments up to six times per call, four of them in a dry run (fan-out
-    points, points, fillet corners, kinks, cycles, geometry: one object per segment and per end
-    point each time): read it once; and one `MergePoints` per polyline plus a final one; (e) the
+    `references/build-and-test.md` "Profiling a session"). Every cross-process call costs ~1-5 ms,
+    and every COM object a call returns costs about as much again (an object array of 656 sketch
+    segments: ~3-4 s on its first read). Done, results unchanged: `ComponentPath` from `Name2`
+    (`component_status` of a 1,559-component assembly 58.8 -> 13.9 s); `check_rebuild` lists
+    documents instead of components (top 32 / 15.8 -> 3.4 s, falls back to the walk on a missing
+    file, a non-suppressed unloaded component or `verbose`); route sketches read in bulk
+    (`SketchRead.cs`) and connection points cached per part (document object + update stamp): a
+    50-wire `route_follow(reimport, draw)` with its harness open alone 582 -> 298 s. Left in that
+    run: `draw_polyline` 91 s (SOLIDWORKS), `import_from_to` 28 s, `routing_status` 3 x 21 s
+    (stub connectors 17 s, segments 11 s, wire bends 14 s), `route_covering` segments 21 s.
+    Next, largest expected gain first: (a) one component table per call or per (assembly,
+    `GetUpdateStamp()`): `FindComponentByName` calls `GetComponents(true)` once per name,
+    `routing_status` lists the route assemblies with `GetModelDoc2` on every component on every
+    call and `stub_check` reads `ComponentReference` of every component (5-8 s per call in a
+    1,559-component top), `import_from_to` lists them three times; (b) `routing_status(route=...)`
+    without the route-assembly list unless asked; (c) the route segment reads
+    (`er.GetSketchSegments(id)` per segment, `GetRouteProperty`) and `route_covering` segments:
+    one pass per call; (d) `ISldWorks.CommandInProgress = true` around a call (documented to speed
+    up out-of-process call sequences; reset in `finally`, check that prompts still show); (e) the
     grid probe re-reads and decodes its `grid_file` on every call (keep the decoded grid per
-    path + modification time in the adapter). Prompts: read a SOLIDWORKS-drawn message through
+    path + modification time in the adapter); (f) whether `GetLines2` / `GetArcs2` header values
+    mark construction geometry (seen: line type 6 / style 4 on construction, 2 / 0 otherwise;
+    undocumented, so `ConstructionGeometry` is still read per segment). Prompts: read a SOLIDWORKS-drawn message through
     UI Automation / MSAA so `auto_answer` can match the question; let a rule name the button
     set it accepts. Heartbeat from inside SOLIDWORKS (`DSldWorksEvents`: `CommandOpenPreNotify`
     / `CommandCloseNotify`, `ActiveDocChangeNotify`; document `RegenNotify` / `RegenPostNotify`)
