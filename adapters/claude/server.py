@@ -3936,6 +3936,7 @@ def check_plan(
     frame_transform: str = "",
     clearance: Annotated[float, Field(ge=0)] = 0.0,
     ignore: str = "[]",
+    ignore_own_route: bool = True,
     ignore_ends_mm: Annotated[float, Field(ge=0)] = 0.0,
     default_diameter: Annotated[float, Field(gt=0)] = 0.006,
     snap_mm: Annotated[float, Field(gt=0)] = 1.0,
@@ -3962,7 +3963,9 @@ def check_plan(
        check_path_clearance(paths_file=probe file) in top_document (activated for the probe,
        then the route's document is activated again, also after an error; empty = the route's
        document): frame_component (the route's sub-assembly in top_document), clearance, ignore
-       (e.g. the connectors the paths end in), batches of max_paths. 'none': no probe.
+       (e.g. the connectors the paths end in), batches of max_paths; ignore_own_route (default
+       True) adds `route` to ignore: the route's own drawn cable is no obstacle to its redraw
+       (its hits stay listed as ignored_hits). 'none': no probe.
        names: JSON list of plan path names to probe only those.
     out_dir: folder for <plan>.probe.json and <plan>.check.json (dry-run check, sizes summary,
        full probe result); default next to the plan file (inline plans: the temp folder).
@@ -4053,9 +4056,17 @@ def check_plan(
         if not clear:
             verdict["reasons"].append("probe: path(s) not clear in the grid (see probe)")
     elif probe == "live":
+        live_ignore = ignore
+        if ignore_own_route and route.strip():
+            try:
+                ign = json.loads(ignore or "[]")
+            except json.JSONDecodeError:
+                ign = None   # left as given: _clearance_live reports the malformed list
+            if isinstance(ign, list) and route.strip() not in ign:
+                live_ignore = json.dumps(ign + [route.strip()])
         with timer.step("probe"):
             _, pl, _note = _in_document(top_document, route_doc, "check_plan", full, lambda: _clearance_live(
-                "[]", 0.0, 0.0, "[]", "[]", clearance, ignore, False, False, limit, False, max_paths,
+                "[]", 0.0, 0.0, "[]", "[]", clearance, live_ignore, False, False, limit, False, max_paths,
                 frame_component, probe_out, names))
         full["probe"] = pl
         clear = bool(pl.get("clear"))

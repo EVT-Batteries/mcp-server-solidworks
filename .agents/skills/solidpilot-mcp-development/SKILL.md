@@ -99,9 +99,9 @@ Get-Process SolidworksExecution -ErrorAction SilentlyContinue | Stop-Process   #
   `references/build-and-test.md`.
 - After stopping the server it is down: call `ensure_ready` (or any MCP tool) before direct HTTP
   calls. A new or changed tool appears only after an MCP restart.
-- Before the restart, call the execution server directly with the `SwCall` helper, or run
-  adapter-side code from a Python process; the running adapter silently drops parameters it does
-  not know. Both in `references/build-and-test.md`.
+- Before the restart, run a tool from the working tree with `adapters/claude/tool_call.py`
+  (adapter tool, or `--exec` for the execution server; `--profile`, `--repeat`): the running
+  adapter silently drops parameters it does not know. Details in `references/build-and-test.md`.
 - `bin/Debug` is tracked in git despite `.gitignore`.
 
 ## Committing

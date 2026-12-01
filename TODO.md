@@ -270,21 +270,26 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
     `GetLength` for arcs only) and the stub check (`RouteReadData`); one `RouteComponents`
     helper for the four route-assembly listings, skipping `.sldprt` components by file name;
     `route_path` draws with `DisplayWhenAdded` and `EnableGraphicsUpdate` off (one view redraw
-    after). A/B in a clean session, same documents: `routing_status(route)` of a 50-wire route
+    after; 73-95 s in five runs against one 103 s run without: gain unproven beyond ~10-20 %);
+    the neighbour search of `check_interference` uses per-body boxes of a multi-body target (the
+    `check_path_clearance` probe part: one sweep per path), so 8 probed paths of a
+    1,559-component assembly check 50 neighbours instead of 200 (`GetInterferences` 63 -> 18.5 s,
+    `check_plan` live repeat 122 -> 63 s, same verdict); `check_plan(ignore_own_route)`;
+    `ISldWorks.CommandInProgress = true` around the draw gave no measurable gain (A/B, two runs
+    each: reverted). A/B in a clean session, same documents: `routing_status(route)` of a 50-wire route
     with its harness open alone 5.6-6.9 -> 1.6-1.9 s, from a 1,559-component top 5.7-7.8 ->
     3.4-8.6 s (noise: `stub_connectors` 0.7-2.5 s on identical calls); the 50-wire
     `route_follow(reimport, draw)` 582 -> 298 -> 165 -> 131 s, wire table byte-identical. Left
     in that run (SOLIDWORKS' own work, ~90 %): `draw_polyline` 74 s for 491 points,
     `ImportFromToList` + `PmOK` 21 s, `MergePoints` 8 s (one per polyline), `ExitRoute` 4 s.
-    Next: (a) `MergePoints` once per group of polylines that do not share ends instead of after
-    each one; (b) `FindComponentByName` lists `GetComponents(true)` once per name, `import_from_to`
-    lists components several times: one table per call; (c) `route_covering` segments (0.7 s
-    per call now); (d) `ISldWorks.CommandInProgress = true` around a call (documented to speed
-    up out-of-process call sequences; reset in `finally`, check that prompts still show); (e) the
-    grid probe re-reads and decodes its `grid_file` on every call (keep the decoded grid per
-    path + modification time in the adapter); (f) whether `GetLines2` / `GetArcs2` header values
-    mark construction geometry (seen: line type 6 / style 4 on construction, 2 / 0 otherwise;
-    undocumented, so `ConstructionGeometry` is still read per segment). Prompts: read a SOLIDWORKS-drawn message through
+    What is left is mostly SOLIDWORKS' own work. Next, measured first: (a) a cold
+    `check_plan` live with the per-body boxes (fewer neighbours should also mean fewer
+    lightweight resolves: 68 resolves took 75 s on the first call); (b) `cleanup_probe` of
+    `check_path_clearance` took 6-15 s per call; (c) the grid probe re-reads and decodes its
+    `grid_file` on every call (keep the decoded grid per path + modification time in the
+    adapter). Measured and left: `MergePoints` after each polyline (8 s per 136 polylines, it
+    joins the next polyline's snapped ends), component listings (1-2 s in a quiet session),
+    the construction flag in the `GetLines2` header (undocumented, ~1 s per read). Prompts: read a SOLIDWORKS-drawn message through
     UI Automation / MSAA so `auto_answer` can match the question; let a rule name the button
     set it accepts. Heartbeat from inside SOLIDWORKS (`DSldWorksEvents`: `CommandOpenPreNotify`
     / `CommandCloseNotify`, `ActiveDocChangeNotify`; document `RegenNotify` / `RegenPostNotify`)

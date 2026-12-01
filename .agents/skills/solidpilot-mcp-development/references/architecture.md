@@ -89,7 +89,7 @@ method marks them; the same marks serve two readers.
   start): tool, argument digest (file paths cut to their base name), start, `dur_ms`, status,
   job id, adapter `steps`, and `calls` (each execution-server call with its spans). Off, the
   hooks cost one attribute test and the server collects nothing. `SOLIDPILOT_PROFILE=1` in the
-  server's own environment profiles every request (direct `SwCall` tests).
+  server's own environment profiles every request (direct HTTP calls without the profile flag).
   `python adapters/claude/profile_summary.py [file | dir]` prints per-tool, per-server-call,
   per-phase (total and self), per-tally and per-step totals, counts, p50 and max.
 - An execution server built before the profiler ignores `profile` and has no activity endpoint

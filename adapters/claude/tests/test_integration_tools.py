@@ -369,6 +369,26 @@ def test_check_plan_live_switches_documents_and_back(fake, tmp_path):
     assert order[-1] == "activate_document" and v["verdict"] == "OK"
 
 
+def test_check_plan_live_ignores_the_routes_own_cable(fake, tmp_path):
+    def ignored(**kw):
+        fake.calls.clear()
+        server.check_plan(
+            route="Harness_1-1",
+            plan=json.dumps(_plan()),
+            probe="live",
+            out_dir=str(tmp_path),
+            **kw,
+        )
+        probes = [p for t, p in fake.calls if t == "check_path_clearance"]
+        assert probes
+        ign = probes[0].get("ignore")
+        return json.loads(ign) if isinstance(ign, str) else list(ign or [])
+
+    assert ignored(ignore='["Plug-1"]') == ["Plug-1", "Harness_1-1"]
+    assert ignored(ignore='["Harness_1-1"]') == ["Harness_1-1"]
+    assert ignored(ignore='["Plug-1"]', ignore_own_route=False) == ["Plug-1"]
+
+
 def test_check_plan_live_switches_back_after_a_failed_probe(monkeypatch, tmp_path):
     f = FakeServer()
 

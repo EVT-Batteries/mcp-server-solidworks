@@ -15,7 +15,8 @@ stays project-agnostic like the code (no design, workspace, company or user name
 
 Branch `feature/sw-routing-addin`, HEAD `2ae9ab2` (bulk route-sketch reads, connection-point
 cache, `check_rebuild` by documents); working tree: speed round 3 (one route read per call, one
-route-assembly listing helper, draw without display updates, profiler folder recreated), built
+route-assembly listing helper, draw without display updates, profiler folder recreated) and
+round 4 (per-body neighbour boxes, `ignore_own_route`, `tool_call.py`), built
 into `bin/Debug` and run live. SOLIDWORKS 2026 SP5.2.
 
 Tools built and live-tested (details in TODO.md "Added" and in each tool's description in
@@ -49,12 +50,16 @@ Busy gate at 20 s; `create_3d_path` with inference, automatic relations and snap
 budgets and limits (`time_budget_s` 60, `max_paths` 24, `max_kink_deg` 15, concentric span 8 mm,
 counts-only results); refuse rather than guess; adapter-side `.xlsx` reading without openpyxl.
 
-### Speed work: third round in the working tree
+### Speed work: rounds 3 and 4 in the working tree
 
 Profiling mode (skill `references/build-and-test.md`, "Profiling a session") measured a 50-wire
 `route_follow(reimport, draw)` with its harness open alone, on a local copy: 582 s, 298 s after
 round 2, 131 s after round 3 (same moves, dry run, wire table byte-identical, coverings, kinks);
-about 90 % of what is left is SOLIDWORKS' own drawing and import. `routing_status(route)`
+about 90 % of what is left is SOLIDWORKS' own drawing and import. Round 4: `check_plan` live
+(8 paths, 1,559-component top, repeat call) 122 -> 63 s by per-body neighbour boxes, same
+verdict; `check_plan(ignore_own_route)`; `CommandInProgress` tried and reverted (no gain);
+`adapters/claude/tool_call.py` runs any tool from the working tree (skill
+`references/build-and-test.md`). `routing_status(route)`
 5.6-6.9 -> 1.6-1.9 s (A/B against the previous exe, same session). `check_rebuild` of a
 1,559-component top: 15.8 s -> 3.4 s. What changed and what is left: TODO.md item 21; API facts
 behind it: `references/api-lessons-routing.md` ("Read route sketches in bulk"). Cross-process

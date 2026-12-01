@@ -95,7 +95,7 @@ namespace SolidworksExecution.Services
                         if (b == null)
                             return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                                 "NO_GEOMETRY", "'" + ComponentPath(t) + "' has no bounding box (no visible solid geometry).");
-                        boxes.Add(b);
+                        boxes.AddRange(BodyBoxesWithin(t, b) ?? new List<double[]> { b });
                     }
                     Profiler.Phase("collect_near");
                     if (asm.GetComponents(true) is object[] tops)
@@ -361,6 +361,33 @@ namespace SolidworksExecution.Services
             catch { return null; }
         }
 
+        // The boxes of a multi-body component's solid bodies, for the neighbour search: a probe part
+        // holds one sweep body per path, and one box around all of them took in every component
+        // between the paths (8 paths: 200 neighbours, 68 of them resolved from lightweight, 616
+        // interferences among the neighbours themselves). A body lies inside its own box, so a
+        // component touching it overlaps that box. Null (use the component box) for a single body,
+        // or when a body box is not inside the component box (bodies in another frame).
+        private static List<double[]> BodyBoxesWithin(IComponent2 c, double[] compBox)
+        {
+            const double tol = 1e-3;   // m: both boxes may be loose
+            var list = new List<double[]>();
+            try
+            {
+                object info;
+                if (!(c.GetBodies3(0, out info) is object[] bodies) || bodies.Length < 2) return null;
+                foreach (var o in bodies)
+                {
+                    var bb = (o as IBody2)?.GetBodyBox() as double[];
+                    if (bb == null || bb.Length < 6) return null;
+                    for (int i = 0; i < 3; i++)
+                        if (bb[i] < compBox[i] - tol || bb[i + 3] > compBox[i + 3] + tol) return null;
+                    list.Add(bb);
+                }
+            }
+            catch { return null; }
+            return list.Count > 0 ? list : null;
+        }
+
         private static bool BoxesWithin(double[] a, double[] b, double margin)
         {
             for (int i = 0; i < 3; i++)
@@ -374,15 +401,17 @@ namespace SolidworksExecution.Services
             List<string> targetPaths, bool includeHidden, List<IComponent2> near, List<string> skippedLight, int depth)
         {
             if (c == null || depth > 30) return;
-            int state = SafeSuppression(c);
+            int state;
+            using (Profiler.Tally("near_state")) state = SafeSuppression(c);
             if (state == 0) return;
-            if (!includeHidden && SafeVisible(c) == 0) return;
+            using (Profiler.Tally("near_state")) if (!includeHidden && SafeVisible(c) == 0) return;
             string path = ComponentPath(c);
             if (IsUnder(path, targetPaths)) return;
             // An ancestor of a named component: look at its other children.
             bool ancestor = targetPaths.Any(t => t.StartsWith(path + "/", StringComparison.OrdinalIgnoreCase));
 
-            var box = ComponentBox(c);
+            double[] box;
+            using (Profiler.Tally("near_GetBox")) box = ComponentBox(c);
             if (box == null)
             {
                 if (IsLightweightState(state)) { skippedLight.Add(path); return; }
@@ -391,13 +420,15 @@ namespace SolidworksExecution.Services
             else if (!ancestor && !boxes.Any(b => BoxesWithin(b, box, margin))) return;
 
             object[] kids = null;
-            try { kids = c.GetChildren() as object[]; } catch { }
-            bool isAssembly = SafeComponentPath(c).EndsWith(".sldasm", StringComparison.OrdinalIgnoreCase);
+            using (Profiler.Tally("near_GetChildren")) try { kids = c.GetChildren() as object[]; } catch { }
+            bool isAssembly;
+            using (Profiler.Tally("near_GetPathName")) isAssembly = SafeComponentPath(c).EndsWith(".sldasm", StringComparison.OrdinalIgnoreCase);
             if ((kids == null || kids.Length == 0) && isAssembly && IsLightweightState(state))
             {
                 // A lightweight sub-assembly near the named parts: load it to see its parts.
                 string ec, em;
-                var r = ResolveForGeometry(asm, c, out ec, out em);
+                IComponent2 r;
+                using (Profiler.Tally("near_resolve_lightweight")) r = ResolveForGeometry(asm, c, out ec, out em);
                 if (r == null) { skippedLight.Add(path); return; }
                 c = r;
                 try { kids = c.GetChildren() as object[]; } catch { }
@@ -412,7 +443,8 @@ namespace SolidworksExecution.Services
             if (IsLightweightState(state))
             {
                 string ec, em;
-                var r = ResolveForGeometry(asm, c, out ec, out em);
+                IComponent2 r;
+                using (Profiler.Tally("near_resolve_lightweight")) r = ResolveForGeometry(asm, c, out ec, out em);
                 if (r == null) { skippedLight.Add(path); return; }
                 c = r;
             }

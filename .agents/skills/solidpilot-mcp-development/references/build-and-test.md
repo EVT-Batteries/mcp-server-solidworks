@@ -73,9 +73,8 @@ opened in its window took a 6 s call to 34-47 s), and identical calls still vary
 phase. Keep the previous exe (`git show HEAD:<bin/Debug path>` into a copy of a scratch build
 folder), stop the server, start that exe by hand, run the call two or three times, stop it, let
 the adapter start `bin/Debug` again, run the same calls, and compare the full results (sort lists
-whose order follows SOLIDWORKS' component order). Without the MCP, call the server with profiling
-from a Python process: `profiler.configure(True, <folder>)`, then
-`execution_client.call_tool(...)`.
+whose order follows SOLIDWORKS' component order). Without the MCP, run the calls with
+`adapters/claude/tool_call.py ... --profile <folder> --repeat N --out <file>` (below).
 
 A benchmark that fits in ten minutes, on a local copy with one small route (a few wires): each
 call once with profiling on, then the summary. `open_document`; `component_status` of three
@@ -88,28 +87,17 @@ largest `self_s` phases with the same run after a change.
 
 ## Testing before the MCP is restarted
 
-Call the execution server directly. Fetch the version first, and do not name the helper `sp`
-(a built-in PowerShell alias) or print with `Write-Output` inside it (that ends up in the return
-value):
-
-```powershell
-function SwCall([string]$tool, [hashtable]$params = @{}) {
-  $sv = (Invoke-RestMethod http://localhost:5000/api/tool/state).stateVersion
-  $body = @{ operationId = [guid]::NewGuid().ToString(); tool = $tool; stateVersion = $sv; params = $params } | ConvertTo-Json -Depth 10
-  $r = Invoke-RestMethod -Uri http://localhost:5000/api/tool/execute -Method Post -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
-  if ($r.status -ne "COMPLETED") { Write-Host "!! $tool $($r.status): $($r.error.code) $($r.error.message)" }
-  $r
-}
-```
-
-Results are in `$r.cadState.features` (often one JSON string).
+`adapters/claude/tool_call.py` runs one tool from the WORKING-TREE code in a Python process (from
+`adapters/claude`: `uv run --no-project --with-requirements requirements.txt python tool_call.py
+<tool> '<json kwargs>'`): an adapter tool (composites included) by default, an execution-server
+tool with `--exec` (its own parameters); `--profile <folder>`, `--repeat N`, `--out <file>`,
+`--chars N`. Use it instead of writing a calling script, and never while the MCP drives
+SOLIDWORKS (one call at a time).
 
 - **A new parameter**: the running adapter drops parameters it does not know without an error
-  (the call succeeds without them). Call the execution server directly (`SwCall`) until the MCP
-  is restarted.
-- **Adapter-side code** can be run before the restart too: import `server` from `adapters/claude`
-  in a Python process (same requirements), set `server._state_version = server.get_state()` and
-  call `server._TOOL_FUNCS[name](**kwargs)`.
+  (the call succeeds without them): run it with `tool_call.py` until the MCP is restarted.
+- **Execution-server results** are in `cadState.features` (often one JSON string); `--exec`
+  prints and writes that payload.
 - **COM from a script**: PowerShell 7 has no `Marshal.GetActiveObject`, and late-bound calls on
   SolidWorks fail (`TYPE_E_ELEMENTNOTFOUND`). For a quick API experiment, compile a small C#
   class with `Add-Type` in Windows PowerShell 5.1 (`powershell.exe -STA`), loading

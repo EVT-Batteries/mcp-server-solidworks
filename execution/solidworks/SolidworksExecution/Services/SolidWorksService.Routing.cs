@@ -1584,8 +1584,7 @@ namespace SolidworksExecution.Services
                     bool prevDisplay = true, prevGraphics = true;
                     var view = doc.ActiveView as IModelView;
                     try { prevDisplay = sm.DisplayWhenAdded; sm.DisplayWhenAdded = false; } catch { }
-                    try { if (view != null) { prevGraphics = view.EnableGraphicsUpdate; view.EnableGraphicsUpdate = false; } } catch { view = null; }
-                    var drawn = new JArray();
+                    try { if (view != null) { prevGraphics = view.EnableGraphicsUpdate; view.EnableGraphicsUpdate = false; } } catch { view = null; }                    var drawn = new JArray();
                     try
                     {
                         expected = 0;

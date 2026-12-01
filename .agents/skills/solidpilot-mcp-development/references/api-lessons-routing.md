@@ -42,7 +42,8 @@ Code: `Services/SolidWorksService.Routing.cs` (and `RouteBends.cs`, `RouteCoveri
   `ReadElectricalRouteCore`): a second read costs the cross-process traffic again.
 - **Drawing a route sketch**: with `AddToDB` on, `ISketchManager.DisplayWhenAdded = false` and
   `IModelView.EnableGraphicsUpdate = false` around the polylines (restored in `finally`, then
-  `GraphicsRedraw2`) cut `draw_polyline` 103 -> 74 s for 491 points, same geometry.
+  `GraphicsRedraw2`): `draw_polyline` 73-95 s for 491 points in five runs against 103 s in one run
+  without, same geometry. `ISldWorks.CommandInProgress = true` on top gave no measurable gain.
 - Resolve every component before reading or editing routes: large-assembly mode keeps 1000+
   components lightweight even with `OpenDoc7` LightWeight false, and a lightweight connector
   cannot be resolved by the wires' Component Reference (Edit Wires shows "'From' or 'To'
