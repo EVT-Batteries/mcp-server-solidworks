@@ -82,32 +82,39 @@ namespace SolidworksExecution.Services
                 }
 
                 // The documents to inspect: the active one, then every distinct loaded component document.
-                Profiler.Phase("list_documents");
+                Profiler.Phase("GetComponents");
                 var docs = new List<KeyValuePair<IModelDoc2, string>> { new KeyValuePair<IModelDoc2, string>(top, "") };
                 var notLoaded = new JArray();
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SafePath(top) };
-                if (recursive && top is IAssemblyDoc asm && asm.GetComponents(false) is object[] comps)
+                object[] comps = recursive && top is IAssemblyDoc asm ? asm.GetComponents(false) as object[] : null;
+                Profiler.Phase("list_documents");
+                if (comps != null)
                 {
                     foreach (var o in comps)
                     {
                         if (!(o is IComponent2 c)) continue;
-                        bool suppressed = false;
-                        suppressed = SafeSuppression(c) == 0;   // IsSuppressed() is also true for some lightweight components
-                        if (suppressed) continue;
+                        int state;
+                        using (Profiler.Tally("GetSuppression2")) state = SafeSuppression(c);
+                        if (state == 0) continue;   // suppressed (IsSuppressed() is also true for some lightweight components)
                         IModelDoc2 d;
                         using (Profiler.Tally("GetModelDoc2")) d = c.GetModelDoc2() as IModelDoc2;
                         if (d == null)
                         {
-                            notLoaded.Add(new JObject
-                            {
-                                ["component"] = ComponentPath(c),
-                                ["path"] = SafeComponentPath(c),
-                                ["reason"] = IsLightweightState(SafeSuppression(c)) ? "lightweight"
-                                    : FileExists(c) ? "not loaded" : "file missing",
-                            });
+                            // Lightweight components are only counted unless verbose lists them:
+                            // their path and file reads cost ~25 ms each across processes.
+                            bool light = IsLightweightState(state);
+                            notLoaded.Add(light && !verbose
+                                ? new JObject { ["reason"] = "lightweight" }
+                                : new JObject
+                                {
+                                    ["component"] = ComponentPath(c),
+                                    ["path"] = SafeComponentPath(c),
+                                    ["reason"] = light ? "lightweight" : FileExists(c) ? "not loaded" : "file missing",
+                                });
                             continue;
                         }
-                        if (seen.Add(SafePath(d))) docs.Add(new KeyValuePair<IModelDoc2, string>(d, ComponentPath(c)));
+                        using (Profiler.Tally("loaded_document"))
+                            if (seen.Add(SafePath(d))) docs.Add(new KeyValuePair<IModelDoc2, string>(d, ComponentPath(c)));
                     }
                 }
 
@@ -333,8 +340,17 @@ namespace SolidworksExecution.Services
         }
 
         // Instance path from the top assembly, e.g. "Sub-1/Part-2".
+        // Name2 of a nested component already is that path ("Sub-1/Part-2"): one cross-process
+        // call instead of two per tree level (measured on a 1,559-component assembly: Name2 equal
+        // to the parent walk for every component, 7 s instead of 43 s). A name without '/' is a
+        // top-level component (no parent) or, should SOLIDWORKS give a leaf name, walked up.
         private static string ComponentPath(IComponent2 c)
         {
+            if (c == null) return "";
+            string full = c.Name2;
+            if (!string.IsNullOrEmpty(full) && full.IndexOf('/') >= 0) return full;
+            if (!string.IsNullOrEmpty(full) && c.GetParent() == null) return full;
+
             var parts = new List<string>();
             int guard = 0;
             while (c != null && guard++ < 50)

@@ -258,7 +258,20 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
     (`sw_activity`) by itself; `route_follow` `timings_s` could add an open-document count if a
     cheap server call reports it.
 21. **Speed on large assemblies** (C#; measure each with the profiling mode before and after,
-    `references/build-and-test.md` "Profiling a session"). Candidates read from the code, largest
+    `references/build-and-test.md` "Profiling a session"). Measured on a 1,559-component top
+    assembly (1,432 lightweight): every cross-process call costs 2-5 ms per component, so a whole
+    listing costs seconds per call kind. `GetComponents(false)` alone took 15.8 s in
+    `check_rebuild` (right after `EditRebuild3`), the `o is IComponent2` cast of each element
+    (a `QueryInterface` per object) about 5 ms more each, `GetSuppression2` 2 ms, `GetModelDoc2`
+    3 ms. Done: `ComponentPath` returns `Name2` when it holds the full path (equal to the parent
+    walk on every component; `component_status` of the whole assembly 58.8 -> 13.9 s);
+    `check_rebuild` counts lightweight components without reading their paths (42.6 -> 32 s).
+    Next for `check_rebuild`: loaded documents from `ISldWorks.GetDocuments` and the lightweight
+    count from `IAssemblyDoc.GetLightWeightComponentCount`, the per-component walk only for
+    `verbose` or to find missing files (check that a missing file still shows). `routing_status`
+    `stub_check` (about 5 s per call, three or four calls per `route_follow`) reads
+    `ComponentReference` of every component: cache the reference -> component table per
+    (assembly, update stamp). Candidates read from the code, largest
     expected gain first: (a) one component table per call or per (assembly, `GetUpdateStamp()`):
     `FindComponentByName` calls `GetComponents(true)` once per name, `routing_status` lists the
     route assemblies with `GetModelDoc2` on every component on every call and lists all

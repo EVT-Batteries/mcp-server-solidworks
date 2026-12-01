@@ -13,9 +13,9 @@ stays project-agnostic like the code (no design, workspace, company or user name
 
 ## Current State
 
-Branch `feature/sw-routing-addin`, HEAD `78a2a67`; working tree: the phases / activity /
-profiling change below (source, contract, adapter, tests, docs; `bin/Debug` NOT rebuilt: the user
-commits after the build). SOLIDWORKS 2026 SP5.2.
+Branch `feature/sw-routing-addin`, HEAD `027edf8` (profiling mode); working tree: two
+enumeration speed-ups (`ComponentPath` via `Name2`, `check_rebuild` lightweight count), built
+into `bin/Debug` and run live. SOLIDWORKS 2026 SP5.2.
 
 Tools built and live-tested (details in TODO.md "Added" and in each tool's description in
 `tool-schemas.json`): routing import and drawing (`import_from_to`, `route_path`, `route_follow`,
@@ -47,23 +47,15 @@ Busy gate at 20 s; `create_3d_path` with inference, automatic relations and snap
 budgets and limits (`time_budget_s` 60, `max_paths` 24, `max_kink_deg` 15, concentric span 8 mm,
 counts-only results); refuse rather than guess; adapter-side `.xlsx` reading without openpyxl.
 
-### Written, not built, not run live: phases, activity endpoint, profiling mode
+### Speed work: profiling mode live, first fixes in the working tree
 
-What it is and how to mark phases: skill `references/architecture.md` ("Phases, activity and the
-profiling mode"); how to profile and the ten-minute benchmark: `references/build-and-test.md`
-("Profiling a session"). The adapter side works against the old server (no `server=` note, lines
-without spans). To finish, with no other session on SOLIDWORKS:
-
-1. Build per the skill (stop `SolidworksExecution`, MSBuild into `bin/Debug`), set
-   `SOLIDPILOT_PROFILE=1` in the MCP entry's `env`, restart the MCP, `ensure_ready`.
-2. `GET http://localhost:5000/api/tool/activity` -> `busy: false`; during a `start_job` job ->
-   `busy: true` with `phase` / `phaseS` changing, and `job_status` prints `step=` / `server=`.
-3. Any tool call -> one line in `<TEMP>/solidpilot_profile/profile_*.jsonl` whose `calls[0]` has
-   `queue_ms`, `exec_ms`, `spans`; `profile_summary.py` prints the tables. Check on a
-   `route_path` draw that the `draw_polyline` spans are one per path and that `exec_ms` minus
-   the depth-0 spans (`(unattributed)`) is small; add phases where it is not.
-4. Run the benchmark, then pick from TODO.md item 21 by the measured `self_s`. The choices made
-   here are listed as unreviewed in `docs/DECISIONS.md` (2026-12-01).
+Profiling mode built and run live (2026-12-01): one JSONL line per call with spans and tallies,
+`job_status` prints `step=` / `server=... phase=...`, `profile_summary.py` tables; `(unattributed)`
+small except `close_document`. How: skill `references/build-and-test.md` ("Profiling a
+session"). The benchmark's measured costs and the next fixes are in TODO.md item 21; re-measure
+each fix with the same benchmark. The two fixes in the working tree change no result (same
+paths, counts and JSON). The profiling choices are listed as unreviewed in `docs/DECISIONS.md`
+(2026-12-01).
 
 ### Fixed offline after the 2026-11-30 live run: recheck after an MCP restart
 
