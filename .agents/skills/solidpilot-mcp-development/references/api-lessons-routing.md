@@ -191,3 +191,64 @@ Repair Route are not in the Routing API. `AddCovering` / `RemoveCovering` do not
 dirty flag (`GetSaveFlag`) on the route sub-assembly, so `save_document` on the parent skipped
 saving coverings (`saved_references: 0`) until `RouteCovering` called `IModelDoc2.SetSaveFlag()`
 on the route document.
+
+## From the SOLIDWORKS 2026 Routing help (read against the Routing API help)
+
+GUI behaviour the help documents, mapped to the API. Untested items say so; test before relying.
+
+- **`ImportFromToList(useExistingAssembly=true)` imports into an existing route sub-assembly**
+  (GUI: Overwrite / Insert / Update data); connectors already placed are found by Component
+  Reference either way, and `searchAllSubAssemblies` extends that to sub-assemblies. The GUI's
+  "Update data" and its options (delete segments with no data, delete connector, replace
+  component, delete segments and create guidelines) and Re-Import From/To have no API: an
+  in-place re-import through the API is untested. Header definitions accept alternatives
+  separated by `;` without spaces (`PartNo;PN`). The from-to Wire name is information only;
+  Wire Spec must match the cable library's Part number.
+- **`IWire.FromComponentReference` / `ToComponentReference` / `FromPinReference` /
+  `ToPinReference` are get/set** (the GUI's "Re-Route Wire(s)"; API example "Swap To and From
+  Components on Each Wire"). Untested: may re-attach a wire whose end does not match instead of
+  `SetRoutePathForWire`.
+- **Route points on electrical connectors and flexible fittings need a sketch point AND a planar
+  face** selected (help "Adding a Route Point"); may be why `InsertRoutePoint` with the point
+  alone created nothing. Untested.
+- **Stubs and moved connectors**: the help updates cables only for components inside the route
+  sub-assembly and driving end fittings moved by mates; the user preference
+  `swAutomaticallyAddDimensionToRouteStubs` exists "to ensure that these route segments update
+  correctly when you move the connectors". Untested for connectors outside the route.
+- **Routing user preferences that change results**: `swUserPreferenceRoutingDouble_e.
+  swSlackPercentage` (adds to every cut length; a route / segment can override it through Route
+  Properties, which has no API member, stored as a route custom property); "Additional internal
+  wire length" on a connection point is added to the cut length too. Toggles worth reading or
+  setting: `swAutomaticallyRouteOnDropOfFlangeConnectors` / `...OfClips` (an inserted connector
+  or clip starts a route), `swAutomaticallyCreateSketchFillets`,
+  `swCreateRoutePartForSegmentsHavingBendRadiusLessThanMinimum`, route error checking and error
+  balloons, `swSaveRouteAssemblyExternally` / `swSaveRoutePartsExternally`,
+  `swIncludeCoveringsInBOM`, `swUseCenterlineDim`. File locations:
+  `swUserPreferenceRoutingFileLocations_e` (library path 1, cable 5, component 6, standard cable
+  7, covering 8).
+- **Stubs on drop**: `IRoutingComponentManager.SetCPointConfiguration(swCPointConfig_e: AddAll
+  1, DoNotAdd 2, Select 3)` sets which connection points get stubs when the part is dropped into
+  a route (the help says nothing of from-to imports).
+- **Bend checks**: the wire / cable minimum-bend checks flag arcs and splines only; the default
+  check flags an arc under half the bundle diameter; Repair Route works on splines; Add Bends,
+  Change Route Diameter and Route through / Rotate / Unhook Clip are GUI only.
+- **Segment fixed length**: `IRouteProperty.GetFixedLength` / `SetFixedLength` act only on
+  segments constrained to a fixed length in the GUI (right-click, adjacent segments of one
+  branch). Distinct from the Fixed Length Covering (GUI only).
+- **Guidelines**: `IAutoRoute` shows, selects, merges and converts guidelines to routes; the
+  GUI's Join and Follow Routing Path (guidelines along a user sketch `Routing_path n`) have no API.
+- **Coverings**: `ICovering` has Name, PartNumber, OuterDiameter and Color only: no thickness (a
+  GUI custom covering takes thickness or OD), no density (route mass comes from the covering
+  library's Density) and no "Appear in drawing", which interference detection needs: coverings
+  made through the API are visual and massless.
+- **Restructuring**: components must be resolved, and components from outside a routing
+  sub-assembly cannot be moved into it (why `ReorganizeComponents` of the connectors into the
+  route fails); the sub-assembly holding the route sketch cannot be dissolved.
+- **Flatten**: `CreateFlattenRoute` lacks the GUI options "maintain 3D orientation" (correct
+  fan-out lengths), include clips / inline components, length annotations and the orientation
+  segment; edits in the flat never reach 3D. The GUI's default connector table template is a
+  `.sldtbt`; the `InsertBomTable4` path needs a `.sldbomtbt`. A connector placed outside the
+  route sub-assembly is an "External connector" on harness drawings.
+  `IRoutingComponentManager.CreateEndConnectorIllustration` only opens its PropertyManager.
+- **Splices**: a splice whose two wire groups arrive in opposite directions "must have two
+  CPoints and one RPoint" for the GUI's splice tools.
