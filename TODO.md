@@ -175,6 +175,24 @@ fake Windows layer, and the adapter-side tools with an injected execution server
 
 Most useful first. Py = adapter only, C# = needs the execution server and live SOLIDWORKS.
 
+0. **Read-only paths can be missing from a running execution server** (Py + C#, safety). The
+   save guard (`SaveBlockReason`) and `file_dependencies`' `read_only_location` read
+   `SOLIDPILOT_READONLY_PATHS` from the execution server's own environment. The adapter only
+   starts the exe when nothing answers `/health`, so an exe started any other way (a benchmark or
+   dev script, another adapter with another environment) runs without the variable and the guard
+   is silently off. Seen once: `file_dependencies` on a released file reported
+   `in_read_only_location: 0`; after stopping the exe and `ensure_ready`, 1. Fix: `/health`
+   returns the fragments the server holds; `ensure_ready` and every save-type call compare them
+   with the adapter's environment and restart the exe (when idle) or refuse to save on a
+   mismatch; or the adapter sends the fragments with each save request. The same holds for any
+   other setting read from the exe's environment.
+0b. **`out_path` on `component_status`, feature diff in `compare_parts`** (Py, C#).
+   `component_status` of a 370-component sub-assembly with transforms is about 58 kB: give it
+   `out_path` like the other large readers (before / after position diffs around a part swap).
+   `compare_parts(detail='features')`: list the feature-tree differences of two versions of a
+   part (added / removed / suppressed features, changed dimensions by name, old -> new) instead
+   of two full `analyze_model(features)` dumps compared by hand.
+
 1. **Find faces by geometry in `add_mate`** (C#). Select a mate face by normal, a point on it and
    a tolerance instead of an index: no slow full face dump, no part / component index mismatch.
    The face readers already filter (`analyze_assembly` faces by kind, axis, `near`, `within`).
