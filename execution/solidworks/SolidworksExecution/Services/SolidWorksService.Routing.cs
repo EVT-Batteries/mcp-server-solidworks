@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.SWRoutingLib;
+using SolidworksExecution.Infrastructure;
 using SolidworksExecution.Models;
 
 namespace SolidworksExecution.Services
@@ -150,6 +151,7 @@ namespace SolidworksExecution.Services
                 var p = request.Params as JObject;
                 string routeName = p?.Value<string>("route") ?? "";
 
+                Profiler.Phase("addin_info");
                 var doc = _solidWorks.IActiveDoc2 as IModelDoc2;
                 var result = new JObject { ["routing"] = RoutingAddinInfo(p?.Value<bool?>("verbose") ?? false) };
                 if (doc == null)
@@ -178,12 +180,16 @@ namespace SolidworksExecution.Services
                 catch { }
 
                 var routes = new JArray();
+                var listPhase = Profiler.Phase("list_route_assemblies");
                 if (asm.GetComponents(false) is object[] all)
+                {
+                    listPhase.Count = all.Length;
                     foreach (var c in all)
                     {
                         var comp = c as IComponent2;
                         if (comp == null) continue;
-                        var sub = comp.GetModelDoc2() as IAssemblyDoc;
+                        IAssemblyDoc sub;
+                        using (Profiler.Tally("GetModelDoc2")) sub = comp.GetModelDoc2() as IAssemblyDoc;
                         if (sub == null) continue;
                         bool isRoute = false;
                         try { isRoute = sub.IsRouteAssembly(); } catch { }
@@ -194,7 +200,9 @@ namespace SolidworksExecution.Services
                             ["file"] = comp.GetPathName(),
                         });
                     }
+                }
                 result["route_assemblies"] = routes;
+                Profiler.Phase(null);
 
                 // connectors: their connection points (pin, location, direction, stub end) in this
                 // assembly's coordinates, for starting route branches on the stub ends as they are
@@ -202,6 +210,7 @@ namespace SolidworksExecution.Services
                 var connTok = p?["connectors"];
                 if (connTok != null && connTok.Type != JTokenType.Null && !(connTok.Type == JTokenType.String && string.IsNullOrWhiteSpace((string)connTok)))
                 {
+                    Profiler.Phase("connectors");
                     var conns = new JArray();
                     var names = new List<string>();
                     string fragment = null;
@@ -231,15 +240,18 @@ namespace SolidworksExecution.Services
 
                 if (!string.IsNullOrEmpty(routeName))
                 {
+                    Profiler.Phase("find_route");
                     var comp = FindComponentByName(asm, routeName);
                     if (comp == null)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "COMPONENT_NOT_FOUND", ComponentNotFoundMessage(asm, routeName));
+                    Profiler.Phase(null);
                     var rj = ReadElectricalRoute(doc, asm, comp, p?.Value<double?>("max_kink_deg") ?? 15.0);
                     var terms = ParseTerminations(p?["terminations"]);
                     if (terms != null) ApplyTerminations(rj, terms);
                     if (p?.Value<bool?>("check_stubs") ?? false)
                     {
+                        Profiler.Phase("stub_check");
                         try { rj["stub_check"] = RouteStubs(asm, comp, rj, p?.Value<double?>("stub_tolerance_mm") ?? 0.05); }
                         catch (Exception ex) { rj["stub_check"] = new JObject { ["error"] = ex.Message }; }
                     }
@@ -262,6 +274,13 @@ namespace SolidworksExecution.Services
         // edit focus to the top assembly.
         private JObject ReadElectricalRoute(IModelDoc2 top, IAssemblyDoc topAsm, IComponent2 routeComp, double maxKinkDeg = 15.0)
         {
+            using (Profiler.Span("read_route"))
+                return ReadElectricalRouteCore(top, topAsm, routeComp, maxKinkDeg);
+        }
+
+        private JObject ReadElectricalRouteCore(IModelDoc2 top, IAssemblyDoc topAsm, IComponent2 routeComp, double maxKinkDeg)
+        {
+            Profiler.Phase("EditAssembly", "into the route");
             var o = new JObject { ["component"] = ComponentPath(routeComp) };
             var routeAsm = routeComp.GetModelDoc2() as IAssemblyDoc;
             if (routeAsm == null) { o["error"] = "component is not an assembly (or not loaded)"; return o; }
@@ -273,11 +292,13 @@ namespace SolidworksExecution.Services
             topAsm.EditAssembly();
             try
             {
+                Profiler.Phase("GetElectricalRoute");
                 var er = rm.GetElectricalRoute() as IElectricalRoute;
                 if (er == null) { o["error"] = "no electrical route in this route assembly"; return o; }
 
                 var wires = new JArray();
                 var wireObjs = new List<IWire>();
+                var wiresPhase = Profiler.Phase("wires");
                 if (er.GetWires() is object[] ws)
                     foreach (var w in ws)
                     {
@@ -325,9 +346,11 @@ namespace SolidworksExecution.Services
                         wires.Add(wj);
                     }
                 o["wires"] = wires;
+                wiresPhase.Count = wires.Count;
                 try { o["cables_count"] = er.GetCablesCount(); } catch { }
 
                 // Kinks SOLIDWORKS does not check (nodes where a wire turns with no arc).
+                Profiler.Phase("wire_bends");
                 try
                 {
                     double[] R = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, T = { 0, 0, 0 };
@@ -354,6 +377,7 @@ namespace SolidworksExecution.Services
                 catch (Exception ex) { o["bends_error"] = ex.Message; }
 
                 var segs = new JArray();
+                var segsPhase = Profiler.Phase("segments");
                 try
                 {
                     object idsObj = rm.GetAllRouteSegmentIDs();
@@ -390,10 +414,12 @@ namespace SolidworksExecution.Services
                 }
                 catch (Exception ex) { o["segments_error"] = ex.Message; }
                 o["segments"] = segs;
+                segsPhase.Count = segs.Count;
             }
             finally
             {
                 // Back to editing the top assembly.
+                Profiler.Phase("EditAssembly", "back to the top");
                 try { topAsm.EditAssembly(); } catch { }
                 top.ClearSelection2(true);
             }
@@ -684,22 +710,27 @@ namespace SolidworksExecution.Services
         private void RouteWiresOn(IModelDoc2 doc, IAssemblyDoc asm, IComponent2 routeComp, JArray steps, JArray warnings,
                                   JObject wirePaths = null, bool routeFirst = true)
         {
-            var routeAsm = routeComp.GetModelDoc2() as IAssemblyDoc;
-            var rrm = routeAsm?.GetRouteManager() as IRouteManager;
-            doc.ClearSelection2(true);
-            routeComp.Select4(false, null, false);
-            asm.EditAssembly();
-            try
+            using (Profiler.Span("route_wires"))
             {
-                var er = rrm?.GetElectricalRoute() as IElectricalRoute;
-                if (er == null) warnings.Add("no electrical route in " + ComponentPath(routeComp));
-                else
+                Profiler.Phase("EditAssembly", "into the route");
+                var routeAsm = routeComp.GetModelDoc2() as IAssemblyDoc;
+                var rrm = routeAsm?.GetRouteManager() as IRouteManager;
+                doc.ClearSelection2(true);
+                routeComp.Select4(false, null, false);
+                asm.EditAssembly();
+                try
                 {
-                    if (routeFirst) steps.Add("RouteWires: " + er.RouteWires());
-                    if (wirePaths != null && wirePaths.Count > 0) SetWirePaths(er, wirePaths, steps, warnings);
+                    Profiler.Phase("GetElectricalRoute");
+                    var er = rrm?.GetElectricalRoute() as IElectricalRoute;
+                    if (er == null) warnings.Add("no electrical route in " + ComponentPath(routeComp));
+                    else
+                    {
+                        if (routeFirst) { Profiler.Phase("RouteWires"); steps.Add("RouteWires: " + er.RouteWires()); }
+                        if (wirePaths != null && wirePaths.Count > 0) { Profiler.Phase("set_wire_paths"); SetWirePaths(er, wirePaths, steps, warnings); }
+                    }
                 }
+                finally { Profiler.Phase("EditAssembly", "back to the top"); try { asm.EditAssembly(); } catch { } doc.ClearSelection2(true); }
             }
-            finally { try { asm.EditAssembly(); } catch { } doc.ClearSelection2(true); }
         }
 
         // wire_paths parameter: a JSON object (or its string form) {wire: [segment ids] | "<wire>"}.
@@ -1078,6 +1109,7 @@ namespace SolidworksExecution.Services
 
                 var steps = new JArray();
                 var warnings = new JArray();
+                Profiler.Phase("resolve_route");
                 var routeComp = RouteBeingEdited(asm);
                 ISketch dryRunSketch = null;
                 if (routeComp == null && dryRun)
@@ -1113,11 +1145,13 @@ namespace SolidworksExecution.Services
                     if (!routeSelected)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SELECTION_FAILED",
                             $"{ComponentPath(routeComp)}: " + "the route feature could not be selected, so Edit Route would open its PropertyManager and wait for a pick (blocking the server). Is a route still being edited elsewhere, or is the route suppressed in this configuration?");
+                    Profiler.Phase("EditRoute");
                     rm.EditRoute();
                     steps.Add("EditRoute");
                     enteredHere = true;
                 }
                 else steps.Add("already editing " + ComponentPath(routeComp));
+                Profiler.Phase("add_cpoints");
                 var routeAsm = routeComp.GetModelDoc2() as IModelDoc2;
 
                 // Connection points to add (each [component, cpoint]).
@@ -1147,6 +1181,7 @@ namespace SolidworksExecution.Services
                 }
                 doc.ClearSelection2(true);
 
+                Profiler.Phase("parse_paths");
                 var sm = doc.SketchManager;
                 var sk = dryRunSketch ?? sm.ActiveSketch as ISketch;
                 steps.Add("active sketch: " + (sk != null ? ((sk as IFeature)?.Name ?? "(route sketch)") : "none"));
@@ -1229,12 +1264,14 @@ namespace SolidworksExecution.Services
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "INVALID_PARAMETER", "fan_out must be a JSON list of {connector, join?, join_distance?, pins?}: " + ex.Message);
                     }
+                    Profiler.Phase("fan_out_sketch_points");
                     var routePts = SketchPointsOf(sk);
                     double onRoute = Math.Max(snapTol, 2e-5);
                     var fanJobs = new List<Tuple<string, List<double[]>, double[]>>();
                     foreach (var fo in fa.OfType<JObject>())
                     {
                         string cn = fo.Value<string>("connector") ?? "";
+                        Profiler.Phase("fan_out", cn);
                         var c = FindComponentByName(asm, cn);
                         if (c == null)
                             return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "COMPONENT_NOT_FOUND",
@@ -1355,8 +1392,10 @@ namespace SolidworksExecution.Services
                     // by a few um, so a bundle drawn to the coordinates an earlier call returned no
                     // longer meets it; found 2026-11-12: a 7 um gap at a breakout), or onto the ends of
                     // the polylines before it in this call.
+                    Profiler.Phase("read_sketch_points");
                     var existing = snapTol > 0 ? SketchPointsOf(sk) : new List<double[]>();
                     var filletCorners = snapTol > 0 ? FilletCornersOf(sk) : new List<double[]>();
+                    Profiler.Phase("snap_ends");
                     var looseEnds = new List<string>();
                     foreach (var job in jobs)
                     {
@@ -1412,9 +1451,12 @@ namespace SolidworksExecution.Services
                             }
                         }
                     }
+                    Profiler.Phase("junction_kinks");
                     var kinkViolations = new List<string>();
                     var junctions = JunctionKinks(sk, jobs, maxKinkDeg, kinkViolations);
+                    Profiler.Phase("route_cycles");
                     var cycleViolations = RouteCycles(sk, jobs, includeSketch: !dryRun || jobs.Count == 1, tol: snapTol);
+                    Profiler.Phase(null);
                     if (cycleViolations.Count > 0 && !allowCycles && !dryRun)
                     {
                         if (enteredHere) { try { rm.ExitRoute(); asm.EditAssembly(); } catch { } }
@@ -1490,11 +1532,12 @@ namespace SolidworksExecution.Services
                         expected = 0;
                         foreach (var job in jobs)
                         {
+                            Profiler.Phase("draw_polyline", job.Item1).Count = job.Item2.Count;
                             double len = DrawFilletedPolyline(sm, job.Item2, job.Item3, warnings);
                             expected += len;
                             if (jobs.Count > 1) drawn.Add(new JObject { ["name"] = job.Item1, ["points"] = job.Item2.Count, ["length_mm"] = Math.Round(len * 1000, 3) });
                             // Merge after each polyline so that the next one's snapped ends join it.
-                            if (jobs.Count > 1 && mergeTol > 0) { try { sk.MergePoints(mergeTol); } catch { } }
+                            if (jobs.Count > 1 && mergeTol > 0) { Profiler.Phase("MergePoints"); try { sk.MergePoints(mergeTol); } catch { } }
                         }
                     }
                     finally
@@ -1507,25 +1550,32 @@ namespace SolidworksExecution.Services
                 }
                 // Merge coincident points (consecutive segments, bundle ends at breakouts, stub ends),
                 // also on a call without points: route_path(points='[]') repairs a gap.
+                Profiler.Phase("MergePoints", "final");
                 if (sk != null && mergeTol > 0)
                 {
                     try { steps.Add($"MergePoints({mergeTol}): " + sk.MergePoints(mergeTol)); }
                     catch (Exception ex) { warnings.Add("MergePoints: " + ex.Message); }
                 }
 
+                Profiler.Phase("sketch_geometry");
                 var result = new JObject { ["route"] = ComponentPath(routeComp) };
                 var tf = TransformJson(routeComp);
                 if (tf != null) result["route_transform"] = tf;
                 if (sk != null) result["sketch"] = RouteSketchGeometry(sk);
+                Profiler.Phase(null);
                 if (expected >= 0) result["drawn_length_mm"] = Math.Round(expected * 1000.0, 3);
                 if (drawnPaths != null) result["paths"] = drawnPaths;
                 if (fanReport.Count > 0) result["fan_out"] = fanReport;
 
                 if (exit)
                 {
+                    Profiler.Phase("ExitRoute");
                     try { rm.ExitRoute(); steps.Add("ExitRoute"); } catch (Exception ex) { steps.Add("ExitRoute failed: " + ex.Message); }
+                    Profiler.Phase("EditAssembly");
                     try { asm.EditAssembly(); steps.Add("EditAssembly"); } catch (Exception ex) { steps.Add("EditAssembly failed: " + ex.Message); }
+                    Profiler.Phase("EditRebuild3");
                     try { doc.EditRebuild3(); } catch { }
+                    Profiler.Phase(null);
                     // Wires (from a from-to import) follow the new geometry: route them, report them.
                     JObject wirePaths = ParseWirePaths(p);
                     bool doRoute = p?.Value<bool?>("route_wires") ?? true;
@@ -1629,6 +1679,7 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "ROUTING_NOT_LOADED", "No RouteManager: load the SOLIDWORKS Routing add-in.");
 
+                Profiler.Phase("show_configuration");
                 var steps = new JArray();
                 var warnings = new JArray();
                 string[] cfgNames = (doc.GetConfigurationNames() as object[])?.Select(o => o.ToString()).ToArray() ?? new string[0];
@@ -1642,6 +1693,7 @@ namespace SolidworksExecution.Services
                     if (!string.Equals(act, showIn[0], StringComparison.OrdinalIgnoreCase))
                         steps.Add($"activate configuration {showIn[0]}: " + doc.ShowConfiguration2(showIn[0]));
                 }
+                Profiler.Phase("replace_old_route");
                 var oldFiles = new List<string>();
                 JArray closedWithoutSaving = null;
                 if (!string.IsNullOrEmpty(replaces))
@@ -1690,6 +1742,7 @@ namespace SolidworksExecution.Services
                         }
                         catch (Exception ex) { warnings.Add("no-save-prompt preference not set: " + ex.Message); }
                     }
+                    Profiler.Phase("DeleteSelection2", "old route");
                     doc.ClearSelection2(true);
                     bool sel = old.Select4(false, null, false);
                     bool del = sel && doc.Extension.DeleteSelection2(0);
@@ -1700,6 +1753,7 @@ namespace SolidworksExecution.Services
                             $"Could not delete the replaced route {oldPath} (nothing imported).");
                     // Close the route document (QuitDoc: no save, no prompt) unless another instance
                     // still uses the file; report every replaced document no longer open.
+                    Profiler.Phase("QuitDoc", "old route documents");
                     closedWithoutSaving = new JArray();
                     foreach (var (d, dp, dt, mod) in replacedDocs)
                     {
@@ -1722,6 +1776,7 @@ namespace SolidworksExecution.Services
                             try { d.SetReadOnlyState(false); } catch { }   // still used elsewhere: writable again for the import
                     }
                 }
+                Profiler.Phase("set_references");
                 var refs = JObject.Parse(refsJson);
                 foreach (var kv in refs)
                 {
@@ -1736,6 +1791,7 @@ namespace SolidworksExecution.Services
                 // just returns false). Fill only the empty ones; names already set are kept.
                 try
                 {
+                    Profiler.Phase("header_definitions");
                     var rs = _solidWorks.GetRoutingSettings() as IRoutingSettings;
                     if (rs != null && rs.GetFromToListHeaderDefinitions(out string hw, out string hfr, out string hfp, out string hfpn,
                             out string htr, out string htp, out string htpn, out string hcab, out string hcore, out string hcol,
@@ -1773,6 +1829,7 @@ namespace SolidworksExecution.Services
                 }
                 catch (Exception ex) { warnings.Add("from-to header definitions: " + ex.Message); }
 
+                Profiler.Phase("edit_route_first");
                 bool editRouteFirst = p?.Value<bool?>("edit_route_first") ?? false;
                 doc.ClearSelection2(true);
                 if (editRouteFirst && !string.IsNullOrEmpty(routeName))
@@ -1792,15 +1849,18 @@ namespace SolidworksExecution.Services
                     }
                 }
                 bool convertGuidelines = p?.Value<bool?>("convert_guidelines") ?? false;
+                Profiler.Phase("list_routes_before");
                 var routesBefore = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var rc in RouteComponents(asm)) routesBefore.Add(ComponentPath(rc));
 
+                Profiler.Phase("ImportFromToList");
                 bool imported = rm.ImportFromToList(fromTo, compLib, cableLib, useExisting, overwrite, searchSubs);
                 steps.Add("ImportFromToList: " + imported);
                 if (!imported)
                     warnings.Add("ImportFromToList returned false: check the from-to header definitions " +
                         "(routing_status from_to_headers), the file paths, and that every Spec is a WireName " +
                         "of the cable library and every From/To Ref a component reference in the assembly.");
+                Profiler.Phase("RunCommand(PmOK)");
                 for (int i = 0; imported && i < pressOk; i++)
                 {
                     bool ok = _solidWorks.RunCommand(-2 /* swCommands_PmOK */, "");
@@ -1809,6 +1869,7 @@ namespace SolidworksExecution.Services
                 }
                 try { steps.Add("edit_target: " + (asm.GetEditTarget() as IModelDoc2)?.GetTitle()); } catch { }
 
+                Profiler.Phase("find_new_route");
                 var result = new JObject { ["imported"] = imported };
                 // The import builds a new route sub-assembly (Harness_<n>) even with existing
                 // connectors; prefer it over the one named in 'route'.
@@ -1818,17 +1879,21 @@ namespace SolidworksExecution.Services
                 if (routeComp == null)
                     routeComp = string.IsNullOrEmpty(routeName) ? RouteBeingEdited(asm) : FindComponentByName(asm, routeName);
                 // Leave any route / component editing before reading.
+                Profiler.Phase("ExitRoute");
                 try { rm.ExitRoute(); } catch { }
                 try { if (asm.GetEditTarget() as IModelDoc2 != doc) asm.EditAssembly(); } catch { }
 
+                Profiler.Phase("convert_guidelines");
                 if (routeComp != null && convertGuidelines)
                     ConvertGuidelinesOn(doc, asm, rm, routeComp, steps, warnings);
 
                 if (routeComp != null)
                 {
+                    Profiler.Phase(null);
                     if (routeWires) RouteWiresOn(doc, asm, routeComp, steps, warnings);
                     result["route"] = ReadElectricalRoute(doc, asm, routeComp);
                 }
+                Profiler.Phase("list_route_assemblies");
                 var routes = new JArray();
                 if (asm.GetComponents(false) is object[] all)
                     foreach (var c in all)
@@ -1841,6 +1906,7 @@ namespace SolidworksExecution.Services
                     }
                 result["route_assemblies"] = routes;
 
+                Profiler.Phase("suppress_in_configurations");
                 // The new route only in its configurations.
                 if (showIn.Count > 0 && routeComp != null && result["new_route"] != null)
                 {
@@ -1848,19 +1914,24 @@ namespace SolidworksExecution.Services
                     var hidden = new JArray();
                     foreach (var cn in cfgNames.Where(c => !showIn.Contains(c, StringComparer.OrdinalIgnoreCase)))
                     {
+                        Profiler.Phase("ShowConfiguration2", cn);
                         doc.ShowConfiguration2(cn);
+                        Profiler.Phase("SetSuppression2", cn);
                         var rc = FindComponentByName(asm, newPath);
                         int rcode = rc == null ? -1 : rc.SetSuppression2(0);
                         if (rcode == 2) hidden.Add(cn); else warnings.Add($"could not suppress {newPath} in configuration {cn} (code {rcode})");
                     }
+                    Profiler.Phase("ShowConfiguration2", showIn[0]);
                     doc.ShowConfiguration2(showIn[0]);
                     result["suppressed_in"] = hidden;
                     result["active_configuration"] = showIn[0];
                 }
+                Profiler.Phase("EditRebuild3");
                 result["steps"] = steps;
                 // Rebuild what is out of date only: ForceRebuild3 marked every loaded reference of a
                 // large assembly modified, and the next save rewrote all of them.
                 try { doc.EditRebuild3(); } catch { }
+                Profiler.Phase("delete_old_files");
                 if (oldFiles.Count > 0)
                 {
                     var gone = new JArray();

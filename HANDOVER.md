@@ -1,6 +1,6 @@
 # Handover: SolidPilot fork (harness-routing tools)
 
-Live snapshot of 2026-11-30 (the text before this rewrite: `git show ac4f3d8:HANDOVER.md`; the
+Live snapshot of 2026-12-01 (the text before the 2026-11-30 rewrite: `git show ac4f3d8:HANDOVER.md`; the
 session-by-session history before the first compaction: `git show a209439:HANDOVER.md`). This file
 stays project-agnostic like the code (no design, workspace, company or user names).
 
@@ -13,8 +13,9 @@ stays project-agnostic like the code (no design, workspace, company or user name
 
 ## Current State
 
-Branch `feature/sw-routing-addin`, HEAD `ac4f3d8`; working tree: this handover rewrite only (the
-user commits). SOLIDWORKS 2026 SP5.2.
+Branch `feature/sw-routing-addin`, HEAD `78a2a67`; working tree: the phases / activity /
+profiling change below (source, contract, adapter, tests, docs; `bin/Debug` NOT rebuilt: the user
+commits after the build). SOLIDWORKS 2026 SP5.2.
 
 Tools built and live-tested (details in TODO.md "Added" and in each tool's description in
 `tool-schemas.json`): routing import and drawing (`import_from_to`, `route_path`, `route_follow`,
@@ -29,8 +30,9 @@ infrastructure (busy gate `SOLIDWORKS_BUSY` after 20 s, timeout recovery by oper
 `GET /api/tool/result/{operationId}`, stale-instance attach `AttachPreferred` / `attachedPid`,
 face cache keyed on `GetUpdateStamp()`).
 
-Offline checks last run: 75 pytest passing (contract sync, plan validation and fillet geometry,
-corridor smoke test).
+Offline checks last run (2026-12-01): 175 pytest passing (contract sync, plan validation and
+fillet geometry, corridor smoke test, profiler and summary); the C# sources compile with `csc` at
+C# 7.3 into a scratch folder (no MSBuild run, `bin/` and `obj/` untouched).
 `route_follow` with `reimport` + `draw` as one call runs live through `start_job` (4.5 to 19 min
 per configuration on a 40-wire harness with four configurations, each run writing its
 `status_path` file). Not verified on those runs: that the replaced route raises no save prompt, and
@@ -44,6 +46,24 @@ Not yet exercised live: the draw path of `route_path` kink checks (`SHARP_JUNCTI
 Busy gate at 20 s; `create_3d_path` with inference, automatic relations and snaps off; the default
 budgets and limits (`time_budget_s` 60, `max_paths` 24, `max_kink_deg` 15, concentric span 8 mm,
 counts-only results); refuse rather than guess; adapter-side `.xlsx` reading without openpyxl.
+
+### Written, not built, not run live: phases, activity endpoint, profiling mode
+
+What it is and how to mark phases: skill `references/architecture.md` ("Phases, activity and the
+profiling mode"); how to profile and the ten-minute benchmark: `references/build-and-test.md`
+("Profiling a session"). The adapter side works against the old server (no `server=` note, lines
+without spans). To finish, with no other session on SOLIDWORKS:
+
+1. Build per the skill (stop `SolidworksExecution`, MSBuild into `bin/Debug`), set
+   `SOLIDPILOT_PROFILE=1` in the MCP entry's `env`, restart the MCP, `ensure_ready`.
+2. `GET http://localhost:5000/api/tool/activity` -> `busy: false`; during a `start_job` job ->
+   `busy: true` with `phase` / `phaseS` changing, and `job_status` prints `step=` / `server=`.
+3. Any tool call -> one line in `<TEMP>/solidpilot_profile/profile_*.jsonl` whose `calls[0]` has
+   `queue_ms`, `exec_ms`, `spans`; `profile_summary.py` prints the tables. Check on a
+   `route_path` draw that the `draw_polyline` spans are one per path and that `exec_ms` minus
+   the depth-0 spans (`(unattributed)`) is small; add phases where it is not.
+4. Run the benchmark, then pick from TODO.md item 21 by the measured `self_s`. The choices made
+   here are listed as unreviewed in `docs/DECISIONS.md` (2026-12-01).
 
 ### Fixed offline after the 2026-11-30 live run: recheck after an MCP restart
 
@@ -129,8 +149,9 @@ Clash checks and planning:
   or leave no modified flag; `save_document` still rewrote rebuild-only references on a large
   assembly (check `swSaveAsOptions_SaveReferenced`).
 - Face cache: the first listing of a face-heavy part (93 s for 2,890 faces) is the floor; a disk cache
-  keyed by path + save time would carry it across restarts. Monitor a long call with a watchdog that
-  reports an open PropertyManager or modal dialog (the MCP `screenshot` queues behind it).
+  keyed by path + save time would carry it across restarts. A long call's phase shows in
+  `job_status` (`server=`); still missing: a watchdog that reports an open PropertyManager or modal
+  dialog by itself for calls not run through `start_job(auto_answer=...)`.
 
 Part and sketch tools:
 

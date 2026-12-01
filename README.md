@@ -110,8 +110,8 @@ The **resources** carry the rule set and the contracts, not behaviour: `recipe:/
 
 ### Document and lifecycle
 - `ensure_ready` — launches SolidWorks via COM and attaches if it is closed (does not open a document).
-- `start_job` / `job_status` — run any tool in a background thread of the adapter (HTTP wait `JOB_HTTP_TIMEOUT`, default 4 h) and read its result later: route draws and imports on large assemblies outlast `LONG_HTTP_TIMEOUT`. `document` activates the document the job acts on first; `auto_answer` (`[{contains, button, max}]`) answers known SOLIDWORKS prompts while the job runs (exact caption, unique match only) and `job_status` lists each click and any dialog left waiting.
-- `sw_activity` / `answer_dialog` — adapter-side (Windows API, never queued behind a running SolidWorks call): main window title, UI responsiveness, CPU load and open dialogs of SOLIDWORKS, optional window grab (may lag while SOLIDWORKS is busy); click a named button of the one matching dialog.
+- `start_job` / `job_status` — run any tool in a background thread of the adapter (HTTP wait `JOB_HTTP_TIMEOUT`, default 4 h) and read its result later: route draws and imports on large assemblies outlast `LONG_HTTP_TIMEOUT`. `document` activates the document the job acts on first; `auto_answer` (`[{contains, button, max}]`) answers known SOLIDWORKS prompts while the job runs (exact caption, unique match only) and `job_status` lists each click and any dialog left waiting (how long it has been open, and why no rule clicked). While a job runs, `job_status` also names the composite's current step and the execution server's running call with the phase it is in and for how long.
+- `sw_activity` / `answer_dialog` — adapter-side (Windows API, never queued behind a running SolidWorks call): main window title, UI responsiveness, CPU load and open dialogs of SOLIDWORKS, optional window grab (may lag while SOLIDWORKS is busy), plus the execution server's own account of the running call and its phase; click a named button of the one matching dialog.
 - `open_new_part` — opens a new part document.
 - `open_document` — opens an existing file from disk (native `.sldprt`/`.sldasm`/`.slddrw`; imports `.ipt`/`.CATPart`/STEP/IGES via 3D Interconnect when the translator is available, otherwise returns a clear `OPEN_FAILED`); `lightweight` opens an assembly's components lightweight or fully resolved.
 - `import_step` — imports a STEP / IGES / Parasolid file, saves it as a `.SLDPRT` and leaves that part open (not the import document), with its bodies and bounding box.
@@ -251,6 +251,8 @@ python server.py
 ```
 
 The adapter connects to the execution layer at `EXECUTION_BASE_URL` (default `http://localhost:5000`; override via `.env`).
+
+**Profiling (opt-in).** With `SOLIDPILOT_PROFILE=1` in the adapter's environment (or `.env`), every tool call appends one JSON line to `profile_<start>_<pid>.jsonl` in `SOLIDPILOT_PROFILE_DIR` (default `<TEMP>/solidpilot_profile`): tool, argument digest (file paths cut to their base name), duration, status, job id and each execution-server call with its queue wait, execution time and phase spans (open, rebuild, each route polyline drawn, import, interference solve, ...). `python adapters/claude/profile_summary.py` prints totals, counts, p50 and max per tool, per server call and per phase. Off by default at no measurable cost.
 
 ### Registering with an AI client (How to Install)
 

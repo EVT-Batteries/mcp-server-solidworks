@@ -27,6 +27,7 @@ namespace SolidworksExecution.Services
         // Ensure the calling thread is STA (e.g. [STAThread] on Main, or a dedicated STA thread).
         public bool Connect()
         {
+            using (Profiler.Span("attach_solidworks"))
             try
             {
                 _solidWorks = AttachPreferred();
@@ -354,6 +355,7 @@ namespace SolidworksExecution.Services
                     default: docType = (int)swDocumentTypes_e.swDocPART; break;
                 }
 
+                Profiler.Phase("OpenDoc", ext);
                 int errors = 0, warnings = 0;
                 IModelDoc2 modelDoc;
                 // lightweight (assemblies only): true opens the components lightweight, false fully
@@ -441,6 +443,7 @@ namespace SolidworksExecution.Services
                 // already-open file returns its IModelDoc2 but does NOT activate it — the previously
                 // active document silently stays active, so follow-up reads (analyze/save_analysis)
                 // hit the WRONG doc. Explicitly activate what we just opened, then verify.
+                Profiler.Phase("ActivateDoc3");
                 int actErr = 0;
                 _solidWorks.ActivateDoc3(modelDoc.GetTitle(), false, 1 /* swDontRebuildActiveDoc */, ref actErr);
                 var nowActive = _solidWorks.IActiveDoc2 as IModelDoc2;
@@ -455,6 +458,7 @@ namespace SolidworksExecution.Services
                         $"Opened '{modelDoc.GetTitle()}' but could not make it the ACTIVE document " +
                         $"(active is '{nowActive?.GetTitle()}').");
 
+                Profiler.Phase("lightweight_count");
                 var openInfo = new List<string> { System.IO.Path.GetFileName(filePath) };
                 if (modelDoc is IAssemblyDoc openedAsm)
                 {

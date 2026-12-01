@@ -29,6 +29,7 @@ and its `references/` (`build-and-test.md`, `api-lessons-*.md`).
 | `check_plan` | One call per route plan iteration: `route_path` dry run (only the problems: sharp junctions, no room, cycles), `plan_probe_sizes`, then a probe offline against a saved grid or live in the top document (batched, then back to the route's document); one compact verdict, full JSON and probe file in `out_dir`. |
 | `route_bundle_lengths` | Read-only: one length per bundle of a harness drawing from a routed route, so each wire's bundles sum to its cut length: segment groups by wire set (`exact_set`), connector end legs (`end_leg`), least squares with a weak segment prior (`lsq`); matrix rank, residuals, warnings, optional CSV. |
 | `sw_activity` / `answer_dialog` | Adapter-side, through the Windows API (never queued behind a running SolidWorks call): main window title, UI responsiveness, CPU load, open dialogs with text and buttons, optional window grab; clicks the exactly named button of the one matching dialog. |
+| Phases, activity, profiling mode | The execution server marks the phases of each call (`Infrastructure/Profiler.cs`): `GET /api/tool/activity` gives the running call, its phase and for how long (shown by `job_status` and `sw_activity` as `server=...`), and with `SOLIDPILOT_PROFILE=1` the adapter writes one JSON line per tool call with the server's spans (`profiler.py`, summary: `profile_summary.py`). Written and unit-tested offline; not yet built into `bin/Debug` nor run live. |
 
 Changes to upstream tools:
 - `insert_component` also inserts sub-assemblies (`.sldasm`). Its description now says that
@@ -66,7 +67,8 @@ Changes to upstream tools:
   `auto_answer=[{contains, button, max}]` runs a watcher thread beside the job that clicks the
   exactly named button of the one matching SOLIDWORKS dialog (Windows API, never the execution
   server) and `job_status` lists each click (`answered`) and dialogs no rule answered
-  (`waiting_on_dialog`).
+  (`waiting_on_dialog`: how long each has been open, and per rule its uses and why its last try
+  did not click).
 - `import_from_to(replaces=...)` closes the replaced route documents without a save prompt
   (marked read-only with "don't prompt to save read-only referenced documents" set for the call,
   then `QuitDoc`) and reports `closed_without_saving`; nothing is ever saved.
@@ -115,6 +117,10 @@ fake Windows layer, and the adapter-side tools with an injected execution server
 - **Dialog reading is Win32 only.** `sw_activity` reads standard Windows dialogs; SOLIDWORKS
   draws some prompts' text itself (only title and buttons show) and non-Win32 dialogs show a
   title only. A window grab may show an old frame while SOLIDWORKS's UI thread is blocked.
+  An `auto_answer` rule therefore matches such a prompt only through its title (the
+  application's name, the same for every prompt) or its button captions (`contains: "Yes|No"`
+  fits every Yes / No prompt), never through the question it asks; and a rule clicks `max`
+  times (default once), so the same prompt coming back stays unanswered.
 - **Fixed-coordinate routes.** A route is drawn from fixed coordinates; it is not linked to the
   parts it connects. When a part moves, the route has to be redrawn (`route_follow`, or
   `create_3d_path` for a plain sketch).
@@ -140,7 +146,10 @@ fake Windows layer, and the adapter-side tools with an injected execution server
   There is no per-configuration dimension or feature suppression tool yet.
 - **Slow on large assemblies**: `component_status` with mates on a fully resolved sub-assembly of
   a ~1000-component assembly took over 10 minutes; the MCP adapter's timeout is shorter, so run
-  such calls with `start_job` or narrow them with `components`.
+  such calls with `start_job` or narrow them with `components`. Read-only calls are slow there
+  for one reason: every component object handed across processes costs 20-30 ms, and
+  `component_status`, `routing_status`, `check_rebuild`, `import_from_to` and the component
+  lookup by name each list the assembly's components again (some two or three times per call).
 - **Timeouts do not cancel.** After an adapter timeout the execution server keeps working on the
   call (one STA thread, calls queue behind it); the error says so, but the caller has to check the
   model state before retrying a model-changing call.
@@ -248,5 +257,25 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
     `terminations_map='auto'` match; a TIMEOUT error could list the open SOLIDWORKS dialogs
     (`sw_activity`) by itself; `route_follow` `timings_s` could add an open-document count if a
     cheap server call reports it.
-21. **Upstream.** The tools are generic (no project, company or user names in the code). Consider
+21. **Speed on large assemblies** (C#; measure each with the profiling mode before and after,
+    `references/build-and-test.md` "Profiling a session"). Candidates read from the code, largest
+    expected gain first: (a) one component table per call or per (assembly, `GetUpdateStamp()`):
+    `FindComponentByName` calls `GetComponents(true)` once per name, `routing_status` lists the
+    route assemblies with `GetModelDoc2` on every component on every call and lists all
+    components again for `check_stubs`, `import_from_to` lists them three times; (b)
+    `routing_status(route=...)` without the route-assembly list unless asked; (c)
+    `ISldWorks.CommandInProgress = true` around a call (documented to speed up out-of-process
+    call sequences; reset in `finally`, check that prompts still show); (d) `route_path` lists
+    the route sketch's segments up to six times per call, four of them in a dry run (fan-out
+    points, points, fillet corners, kinks, cycles, geometry: one object per segment and per end
+    point each time): read it once; and one `MergePoints` per polyline plus a final one; (e) the
+    grid probe re-reads and decodes its `grid_file` on every call (keep the decoded grid per
+    path + modification time in the adapter). Prompts: read a SOLIDWORKS-drawn message through
+    UI Automation / MSAA so `auto_answer` can match the question; let a rule name the button
+    set it accepts. Heartbeat from inside SOLIDWORKS (`DSldWorksEvents`: `CommandOpenPreNotify`
+    / `CommandCloseNotify`, `ActiveDocChangeNotify`; document `RegenNotify` / `RegenPostNotify`)
+    only through an in-process add-in: sunk by this out-of-process server, every event is a
+    blocking cross-process call into its STA thread (an `OnIdleNotify` sink would stall the
+    SOLIDWORKS UI whenever the server computes).
+22. **Upstream.** The tools are generic (no project, company or user names in the code). Consider
     proposing them to `eyfel/mcp-server-solidworks` (AGPL-3.0; upstream also asks for a CLA).

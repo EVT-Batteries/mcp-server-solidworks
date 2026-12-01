@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
+using SolidworksExecution.Infrastructure;
 using SolidworksExecution.Models;
 
 
@@ -70,8 +71,10 @@ namespace SolidworksExecution.Services
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
 
                 // Lightweight components have no loaded model: their features cannot be checked.
+                Profiler.Phase("resolve_lightweight");
                 int resolvedLight = resolveLightweight && top is IAssemblyDoc la ? ResolveAllLightweightComponents(la) : 0;
 
+                Profiler.Phase(!rebuild ? null : force ? "ForceRebuild3" : "EditRebuild3");
                 if (rebuild)
                 {
                     if (force) top.ForceRebuild3(false);
@@ -79,6 +82,7 @@ namespace SolidworksExecution.Services
                 }
 
                 // The documents to inspect: the active one, then every distinct loaded component document.
+                Profiler.Phase("list_documents");
                 var docs = new List<KeyValuePair<IModelDoc2, string>> { new KeyValuePair<IModelDoc2, string>(top, "") };
                 var notLoaded = new JArray();
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SafePath(top) };
@@ -90,7 +94,8 @@ namespace SolidworksExecution.Services
                         bool suppressed = false;
                         suppressed = SafeSuppression(c) == 0;   // IsSuppressed() is also true for some lightweight components
                         if (suppressed) continue;
-                        var d = c.GetModelDoc2() as IModelDoc2;
+                        IModelDoc2 d;
+                        using (Profiler.Tally("GetModelDoc2")) d = c.GetModelDoc2() as IModelDoc2;
                         if (d == null)
                         {
                             notLoaded.Add(new JObject
@@ -106,11 +111,13 @@ namespace SolidworksExecution.Services
                     }
                 }
 
+                Profiler.Phase("whats_wrong").Count = docs.Count;
                 var report = new JArray();
                 int errors = 0, warnings = 0;
                 foreach (var kv in docs)
                 {
-                    var items = WhatsWrong(kv.Key, includeWarnings, ref errors, ref warnings);
+                    JArray items;
+                    using (Profiler.Tally("WhatsWrong")) items = WhatsWrong(kv.Key, includeWarnings, ref errors, ref warnings);
                     if (items.Count == 0) continue;
                     var dj = new JObject
                     {
@@ -122,6 +129,7 @@ namespace SolidworksExecution.Services
                     report.Add(dj);
                 }
 
+                Profiler.Phase(null);
                 var result = new JObject
                 {
                     ["document"] = top.GetTitle(),

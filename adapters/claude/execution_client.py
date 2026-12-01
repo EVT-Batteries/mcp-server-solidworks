@@ -4,8 +4,10 @@ import threading
 import time
 
 import httpx
+import profiler as _prof
 from adapter_log import write as _log
 from config import (
+    ACTIVITY_ENDPOINT,
     CONNECT_TIMEOUT,
     ENSURE_ENDPOINT,
     ENSURE_TIMEOUT,
@@ -207,6 +209,20 @@ def get_state() -> int:
     return sv
 
 
+def get_activity(timeout: float = 1.0) -> dict | None:
+    """GET /api/tool/activity: what the execution server's SolidWorks worker is doing now (the
+    running call, its phase and how long it has been in it, the phase that ended last, calls
+    waiting). Answered without touching SolidWorks, also while a call runs. None when the server
+    is down, too old to have the endpoint, or slow: never raises, never starts the server."""
+    try:
+        with _http_client(timeout=httpx.Timeout(timeout, connect=min(timeout, 0.5))) as client:
+            response = client.get(ACTIVITY_ENDPOINT)
+        body = response.json() if response.status_code == 200 else None
+    except Exception:  # noqa: BLE001 - a status read must never fail its caller
+        return None
+    return body if isinstance(body, dict) and "busy" in body else None
+
+
 def call_tool(tool_name: str, operation_id: str, state_version: int, params: dict,
               timeout: float | None = None) -> dict:
     """
@@ -215,7 +231,20 @@ def call_tool(tool_name: str, operation_id: str, state_version: int, params: dic
     Returns the parsed JSON response body on HTTP 200.
     Raises ExecutionLayerError on HTTP 400 or unexpected status codes, and on a timeout
     (`timeout` seconds, default HTTP_TIMEOUT).
+
+    With profiling on (SOLIDPILOT_PROFILE=1) the request asks the server for the call's phase
+    spans; they go to the profile file and are taken out of the returned body.
     """
+    if not _prof.ENABLED:
+        return _call_tool(tool_name, operation_id, state_version, params, timeout, False)
+    with _prof.exec_call(tool_name, operation_id, params) as call:
+        body = _call_tool(tool_name, operation_id, state_version, params, timeout, True)
+        call.done(body)
+        return body
+
+
+def _call_tool(tool_name: str, operation_id: str, state_version: int, params: dict,
+               timeout: float | None, profile: bool) -> dict:
     budget = timeout or HTTP_TIMEOUT
     payload = {
         "operationId": operation_id,
@@ -223,6 +252,8 @@ def call_tool(tool_name: str, operation_id: str, state_version: int, params: dic
         "stateVersion": state_version,
         "params": params,
     }
+    if profile:   # an execution server built before the profiler ignores the field
+        payload["profile"] = True
 
     _log(f"-> {tool_name} op={operation_id} sv={state_version}")
 

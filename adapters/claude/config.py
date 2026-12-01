@@ -16,6 +16,7 @@ EXECUTE_ENDPOINT = f"{EXECUTION_BASE_URL}/api/tool/execute"
 STATE_ENDPOINT = f"{EXECUTION_BASE_URL}/api/tool/state"
 HEALTH_ENDPOINT = f"{EXECUTION_BASE_URL}/health"
 RESULT_ENDPOINT = f"{EXECUTION_BASE_URL}/api/tool/result"
+ACTIVITY_ENDPOINT = f"{EXECUTION_BASE_URL}/api/tool/activity"
 ENSURE_ENDPOINT = f"{EXECUTION_BASE_URL}/ensure_ready"
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "30"))
 # Tools that walk a whole assembly (mates, interference, rebuild checks, imports) can take minutes

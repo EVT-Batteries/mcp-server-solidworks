@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.SWRoutingLib;
+using SolidworksExecution.Infrastructure;
 using SolidworksExecution.Models;
 
 namespace SolidworksExecution.Services
@@ -109,16 +110,19 @@ namespace SolidworksExecution.Services
                 var usedImports = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var uncovered = new JArray();
                 int changed = 0;
+                Profiler.Phase("EditAssembly", "into the route");
                 doc.ClearSelection2(true);
                 routeComp.Select4(false, null, false);
                 asm.EditAssembly();
                 try
                 {
+                    Profiler.Phase("GetElectricalRoute");
                     var er = rm.GetElectricalRoute() as IElectricalRoute;
                     if (er == null)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "NO_ELECTRICAL_ROUTE",
                             "No electrical route in " + ComponentPath(routeComp) + ".");
                     // Wire set of every segment.
+                    Profiler.Phase("wire_sets");
                     var wiresOf = new Dictionary<int, SortedSet<string>>();
                     if (er.GetWires() is object[] ws)
                         foreach (var o in ws)
@@ -135,6 +139,7 @@ namespace SolidworksExecution.Services
                     object idsObj = rm.GetAllRouteSegmentIDs();
                     if (idsObj is int[] ia) allIds.AddRange(ia);
                     else if (idsObj is object[] oa) allIds.AddRange(oa.Select(Convert.ToInt32));
+                    Profiler.Phase("segments", action).Count = allIds.Count;
                     foreach (int id in allIds)
                     {
                         wiresOf.TryGetValue(id, out var wset);
@@ -231,9 +236,11 @@ namespace SolidworksExecution.Services
                 }
                 finally
                 {
+                    Profiler.Phase("EditAssembly", "back to the top");
                     try { asm.EditAssembly(); } catch { }
                     doc.ClearSelection2(true);
                 }
+                Profiler.Phase("EditRebuild3");
                 if (action == "add" || action == "remove" || action == "import")
                 {
                     try { doc.EditRebuild3(); } catch { }
@@ -245,6 +252,7 @@ namespace SolidworksExecution.Services
                         try { doc.SetSaveFlag(); } catch { }
                     }
                 }
+                Profiler.Phase(null);
                 var result = new JObject
                 {
                     ["route"] = ComponentPath(routeComp),

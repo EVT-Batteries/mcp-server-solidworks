@@ -36,6 +36,10 @@ namespace SolidworksExecution.Infrastructure
         private readonly object _infoLock = new object();
         private string _currentLabel;
         private DateTime _currentStartUtc;
+        private int _waiting;
+
+        /// <summary>Requests waiting for the worker to become free (not yet failed as busy).</summary>
+        public int Waiting => Volatile.Read(ref _waiting);
 
         private StaExecutor()
         {
@@ -77,7 +81,11 @@ namespace SolidworksExecution.Infrastructure
         /// </summary>
         public T Run<T>(Func<T> func, string label, TimeSpan startTimeout)
         {
-            if (!_gate.Wait(startTimeout))
+            bool free;
+            Interlocked.Increment(ref _waiting);
+            try { free = _gate.Wait(startTimeout); }
+            finally { Interlocked.Decrement(ref _waiting); }
+            if (!free)
             {
                 string busyLabel;
                 DateTime busySince;

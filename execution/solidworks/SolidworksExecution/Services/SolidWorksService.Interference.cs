@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
+using SolidworksExecution.Infrastructure;
 using SolidworksExecution.Models;
 using SolidWorks.Interop.sldworks;
 
@@ -58,9 +59,11 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "MISSING_PARAMETER", "A clearance check needs `components`: the parts to check against their neighbours.");
 
+                Profiler.Phase("resolve_lightweight");
                 int resolvedAll = resolveAll ? ResolveAllLightweightComponents(asm) : 0;
 
                 // The named components, with their models loaded.
+                Profiler.Phase("find_targets");
                 var targets = new List<IComponent2>();
                 foreach (var n in wanted)
                 {
@@ -84,6 +87,7 @@ namespace SolidworksExecution.Services
                     // Neighbours: the leaf components whose bounding box comes within the clearance
                     // of a named component's box. Only those are handed to SolidWorks.
                     double margin = Math.Max(clearance, 1e-6);
+                    Profiler.Phase("target_boxes");
                     var boxes = new List<double[]>();
                     foreach (var t in targets)
                     {
@@ -93,10 +97,12 @@ namespace SolidworksExecution.Services
                                 "NO_GEOMETRY", "'" + ComponentPath(t) + "' has no bounding box (no visible solid geometry).");
                         boxes.Add(b);
                     }
+                    Profiler.Phase("collect_near");
                     if (asm.GetComponents(true) is object[] tops)
                         foreach (var o in tops)
                             if (o is IComponent2 c)
                                 CollectNear(asm, c, boxes, margin, targetPaths, includeHidden, near, skippedLight, 0);
+                    Profiler.Phase("surface_only_check").Count = near.Count;
                     result["checked"] = new JArray(targetPaths.ToArray());
                     result["neighbours_checked"] = near.Count;
                     // Surface-only neighbours (no solid body): Interference Detection cannot see a clash
@@ -139,15 +145,18 @@ namespace SolidworksExecution.Services
                 else result["checked"] = "all components";
 
                 // Interference Detection. With a selection, SolidWorks checks the selected components.
+                Profiler.Phase(null);
                 var found = new List<JObject>();
                 var interfering = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 int total = 0;
                 if (targets.Count == 0 || near.Count > 0)
                 {
+                    Profiler.Phase("select_components").Count = targets.Count + near.Count;
                     modelDoc.ClearSelection2(true);
                     foreach (var c in targets.Concat(near))
                         try { c.Select4(true, null, false); } catch { }
 
+                    Profiler.Phase("GetInterferences");
                     var mgr = asm.InterferenceDetectionManager;
                     try
                     {
@@ -160,6 +169,7 @@ namespace SolidworksExecution.Services
                         mgr.IgnoreHiddenBodies = !includeHidden;
                         if (mgr.GetInterferences() is object[] ints)
                         {
+                            Profiler.Phase("read_interferences").Count = ints.Length;
                             foreach (var o in ints)
                             {
                                 if (!(o is IInterference inf)) continue;
@@ -202,10 +212,12 @@ namespace SolidworksExecution.Services
                     }
                     finally
                     {
+                        Profiler.Phase("InterferenceDetectionManager.Done");
                         try { mgr.Done(); } catch { }
                         modelDoc.ClearSelection2(true);
                     }
                 }
+                Profiler.Phase(null);
                 found = found.OrderByDescending(j => j.Value<double>("volume_m3")).ToList();
                 result["interference_count"] = total;
                 result["interferences"] = new JArray(found.Take(limit).ToArray());
@@ -215,6 +227,7 @@ namespace SolidworksExecution.Services
                 bool clearanceOk = true;
                 if (clearance > 0)
                 {
+                    Profiler.Phase("clearance_distances").Count = targets.Count * near.Count;
                     var violations = new List<JObject>();
                     var unmeasured = new JArray();
                     var distances = new JObject();
@@ -273,6 +286,7 @@ namespace SolidworksExecution.Services
                 }
                 if (ignoredSameParent > 0) result["ignored_same_parent"] = ignoredSameParent;
 
+                Profiler.Phase("lightweight_count");
                 int stillLight = LightweightCount(asm);
                 if (resolvedAll > 0) result["lightweight_resolved"] = resolvedAll;
                 if (compact) { if (_autoResolved.Count > 0) result["resolved_from_lightweight_count"] = _autoResolved.Count; }

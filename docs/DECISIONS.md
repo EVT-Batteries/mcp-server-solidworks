@@ -17,3 +17,11 @@ Unreviewed (taken by the agent without the user; confirm or reverse):
 - `check_path_clearance` and `route_path` refuse rather than guess (`SELECTION_FAILED`,
   `WRONG_DOCUMENT`, `END_NOT_ON_ROUTE`, `SHARP_JUNCTION`, `INVALID_PARAMETER` above `max_paths`).
 - Adapter-side `.xlsx` reading with the standard library (no openpyxl dependency).
+- 2026-12-01, phases / activity / profiling: profiling is asked per request (`profile: true`,
+  sent when the adapter has `SOLIDPILOT_PROFILE=1`), so the execution server needs no setting;
+  profile files go to `<TEMP>/solidpilot_profile` by default (outside the repository, since they
+  hold component and route names); `job_status` (RUNNING) and `sw_activity` read the execution
+  server's `GET /api/tool/activity` (they never called the server before; the endpoint never
+  touches the SolidWorks worker); `waiting_on_dialog` reports "open N s (first seen ...)"
+  instead of "since N s", and a prompt of the same kind that comes back counts from its new
+  start; no SOLIDWORKS event sink in the out-of-process server (TODO.md item 21).

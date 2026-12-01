@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
+using SolidworksExecution.Infrastructure;
 using SolidworksExecution.Models;
 
 
@@ -98,11 +99,15 @@ namespace SolidworksExecution.Services
                 var missing = new JArray();
                 int total = 0;
                 int outsideRegion = 0;
+                // The profile separates the lookups, the paths and the records: handing component
+                // objects across processes dominates on a large assembly.
+                Profiler.Phase(wanted.Count > 0 ? "named_components" : hasRegion ? "region_walk" : "all_components").Count = wanted.Count;
                 if (wanted.Count > 0)
                 {
                     foreach (var n in wanted)
                     {
-                        var c = FindComponentByName(asm, n);
+                        IComponent2 c;
+                        using (Profiler.Tally("FindComponentByName")) c = FindComponentByName(asm, n);
                         if (c == null) { missing.Add(n); continue; }
                         total++;
                         if (DateTime.UtcNow > deadline) { truncated = true; break; }
@@ -113,7 +118,8 @@ namespace SolidworksExecution.Services
                             if (cbox == null || !BoxesWithin(cbox, regionWorld, 0)) { outsideRegion++; continue; }
                             if (leavesOnly && HasChildren(c)) continue;
                         }
-                        list.Add(ComponentStatusJson(c, includeMates, boxes, deadline, cpath, cbox, boxes));
+                        using (Profiler.Tally("status_record"))
+                            list.Add(ComponentStatusJson(c, includeMates, boxes, deadline, cpath, cbox, boxes));
                     }
                 }
                 else if (hasRegion)
@@ -125,6 +131,7 @@ namespace SolidworksExecution.Services
                     if (asm.GetComponents(true) is object[] tops)
                         foreach (var o in tops)
                             RegionWalk(o as IComponent2, "", regionWorld, recursive, leavesOnly, boxCache, kept, noBox, ref total, deadline, ref truncated, 0);
+                    Profiler.Phase("region_records").Count = kept.Count;
                     foreach (var h in kept)
                     {
                         string state = SuppressionName(h.C);
@@ -149,7 +156,8 @@ namespace SolidworksExecution.Services
                         total++;
                         string state = SuppressionName(c);
                         counts[state] = (counts.Value<int?>(state) ?? 0) + 1;
-                        string path = ComponentPath(c);
+                        string path;
+                        using (Profiler.Tally("ComponentPath")) path = ComponentPath(c);
                         if (!string.IsNullOrEmpty(match)
                             && path.IndexOf(match, StringComparison.OrdinalIgnoreCase) < 0
                             && SafeComponentPath(c).IndexOf(match, StringComparison.OrdinalIgnoreCase) < 0)
@@ -157,9 +165,11 @@ namespace SolidworksExecution.Services
                         if (!StateMatches(c, state, stateFilter)) continue;
                         if (list.Count >= limit) continue;
                         if (DateTime.UtcNow > deadline) { truncated = true; break; }
-                        list.Add(ComponentStatusJson(c, includeMates, boxes, deadline, path, null, false, boxCache));
+                        using (Profiler.Tally("status_record"))
+                            list.Add(ComponentStatusJson(c, includeMates, boxes, deadline, path, null, false, boxCache));
                     }
                 }
+                Profiler.Phase(null);
 
                 var result = new JObject
                 {

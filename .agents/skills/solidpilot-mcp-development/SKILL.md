@@ -69,7 +69,9 @@ description: >-
    merges with upstream simple; add `<Compile Include>` (and any new `<Reference>`, e.g.
    `System.Drawing`) to the `.csproj`; add the `case` in `ToolController.Dispatch`. Follow the
    existing method shape: duplicate check, state-version check, `EnsureConnected`, try / catch
-   `COMException` -> `BuildFailed(code, message)`.
+   `COMException` -> `BuildFailed(code, message)`. Mark the slow steps with `Profiler.Phase` /
+   `Span` / `Tally` (rules in `references/architecture.md`): `job_status` shows the phase a
+   running call is in, and the profiling mode times them.
 3. **Contract**: add the tool to `tool-schemas.json` (description, params, output shape).
 4. **Adapter**: add the `@mcp.tool` in `server.py`. The docstring is all the model sees: units
    (meters), what changes, what the result holds. Variable-length arrays are JSON strings
@@ -112,8 +114,8 @@ is written follow the rules of the project that uses this repository.
 
 | File | Read when |
 |---|---|
-| `references/architecture.md` | A call fails with `SOLIDWORKS_BUSY` or TIMEOUT; tools drive the wrong (closed) SolidWorks instance; touching adapter errors, adapter-side tools / composites, face / box / tessellation caches, `state_version`, probe sizing, `set_component_state` |
-| `references/build-and-test.md` | Looking up an API signature, restoring packages, building, running Python tests, calling the server before an MCP restart, scripting COM from PowerShell or Python, testing safely, temporary geometry in an assembly |
+| `references/architecture.md` | A call fails with `SOLIDWORKS_BUSY` or TIMEOUT; tools drive the wrong (closed) SolidWorks instance; touching adapter errors, adapter-side tools / composites, face / box / tessellation caches, `state_version`, probe sizing, `set_component_state`; adding phases to a tool, reading `job_status` `server=` notes, the profile file format |
+| `references/build-and-test.md` | Looking up an API signature, restoring packages, building, running Python tests, calling the server before an MCP restart, scripting COM from PowerShell or Python, testing safely, temporary geometry in an assembly; finding where a slow tool spends its time (profiling a session, benchmark) |
 | `references/api-lessons-geometry.md` | Sketches (2D / 3D), sweeps, feature selection, rebuild warnings with code 1, interference / measure, probe sweeps, surface bodies, screenshots, zoom, isolating components |
 | `references/api-lessons-assemblies.md` | Inserting, nesting, replacing or deleting components; face indices; mates; lightweight / suppression / configurations; large or surface-body models; saving |
 | `references/api-lessons-routing.md` | Anything in the SOLIDWORKS Routing add-in: route edit mode, from-to import, connection points, fan-outs, bends, cycles, flatten and drawings, clips, coverings |

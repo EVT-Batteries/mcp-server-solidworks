@@ -176,6 +176,28 @@ namespace SolidworksExecution.Controllers
             return Request.CreateResponse(HttpStatusCode.OK, new { state = "unknown" });
         }
 
+        // What the SolidWorks worker is doing now, without touching it (never waits, no COM): the
+        // running call, its current phase and how long it has been in it, the phase that ended
+        // last, and the calls waiting for the worker. A call that moves from phase to phase is
+        // working; one that sits in a single COM phase is computing or waiting on a dialog (the
+        // open dialogs tell which: the adapter's sw_activity).
+        [HttpGet]
+        [Route("activity")]
+        public HttpResponseMessage GetActivity()
+        {
+            var a = Profiler.Activity();
+            a["serverTimeUtc"] = DateTime.UtcNow.ToString("o");
+            a["waiting"] = StaExecutor.Instance.Waiting;
+            string label;
+            DateTime since;
+            if (StaExecutor.Instance.TryGetCurrent(out label, out since))
+            {
+                a["workerCall"] = label;
+                a["workerSinceUtc"] = since.ToString("o");
+            }
+            return Request.CreateResponse(HttpStatusCode.OK, a);
+        }
+
         [HttpPost]
         [Route("execute")]
         public HttpResponseMessage Execute([FromBody] ToolRequest request)
@@ -203,13 +225,20 @@ namespace SolidworksExecution.Controllers
             ExecLog.Write($"-> {request.Tool} op={request.OperationId} sv={request.StateVersion}");
 
             ExecutionResponse response;
+            long arrived = System.Diagnostics.Stopwatch.GetTimestamp();
+            Newtonsoft.Json.Linq.JObject profile = null;
 
             try
             {
                 // All COM-touching work runs on the single dedicated STA thread (P0.1) — OWIN request
                 // threads are MTA, which made sheet-metal calls return null and add_edge_feature deadlock.
-                response = StaExecutor.Instance.Run(() => Dispatch(request),
-                    $"{request.Tool} op={request.OperationId}", StaExecutor.DefaultStartTimeout);
+                // Profiler: the call's phases (activity always, spans when the request asks).
+                response = StaExecutor.Instance.Run(() =>
+                {
+                    Profiler.BeginCall(request.Tool, request.OperationId, request.Profile, arrived);
+                    try { return Dispatch(request); }
+                    finally { profile = Profiler.EndCall(); }
+                }, $"{request.Tool} op={request.OperationId}", StaExecutor.DefaultStartTimeout);
             }
             catch (StaBusyException busy)
             {
@@ -243,11 +272,13 @@ namespace SolidworksExecution.Controllers
                     new { error = $"Unknown tool: {request.Tool}" });
             }
 
+            string took = $" in {(System.Diagnostics.Stopwatch.GetTimestamp() - arrived) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F0} ms";
             if (response.Status == "FAILED")
-                ExecLog.Write($"<- {request.Tool} FAILED {response.Error?.Code}: {response.Error?.Message}");
+                ExecLog.Write($"<- {request.Tool} FAILED {response.Error?.Code}: {response.Error?.Message}{took}");
             else
-                ExecLog.Write($"<- {request.Tool} {response.Status} sv={response.StateVersion}");
+                ExecLog.Write($"<- {request.Tool} {response.Status} sv={response.StateVersion}{took}");
 
+            if (profile != null) response.Profile = profile;
             stored = response;
             return Request.CreateResponse(HttpStatusCode.OK, response);
         }

@@ -5,7 +5,8 @@
     "verified": "boolean",
     "state_version": "integer",
     "cad_state": "→ state-format.json structure",
-    "error": null
+    "error": null,
+    "profile": "optional, COMPLETED and FAILED: only when the request carries profile: true (the adapter sends it with SOLIDPILOT_PROFILE=1) or the server runs with SOLIDPILOT_PROFILE=1 — { tool, queue_ms (wait for the SolidWorks worker), exec_ms, spans: [{ n (phase name; a COM call's name when the phase is one call), d (nesting depth), t (ms after the call started), ms, c? (items handled), x? (short detail) }], tallies?: { name: { c, ms, max_ms } } (summed per-item costs of a loop), dropped? (spans beyond 4000) }"
   },
   "FAILED": {
     "operation_id": "string",

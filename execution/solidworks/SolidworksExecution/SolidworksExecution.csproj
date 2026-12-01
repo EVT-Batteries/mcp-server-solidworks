@@ -91,6 +91,7 @@
     <Compile Include="Infrastructure\ExecLog.cs" />
     <Compile Include="Infrastructure\IOperationGuard.cs" />
     <Compile Include="Infrastructure\OperationGuard.cs" />
+    <Compile Include="Infrastructure\Profiler.cs" />
     <Compile Include="Infrastructure\StaExecutor.cs" />
     <Compile Include="Models\CadState.cs" />
     <Compile Include="Models\ExecutionResponse.cs" />

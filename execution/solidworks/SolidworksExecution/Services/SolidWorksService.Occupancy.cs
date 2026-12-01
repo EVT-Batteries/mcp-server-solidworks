@@ -753,6 +753,7 @@ namespace SolidworksExecution.Services
 
                 // 1. Leaf parts whose world box touches the region.
                 string boxStatus;
+                Profiler.Phase("collect_leaves");
                 var boxCache = AssemblyBoxCache(modelDoc, out boxStatus);
                 var leaves = new List<OccLeaf>();
                 var skippedLight = new List<string>();
@@ -765,6 +766,7 @@ namespace SolidworksExecution.Services
                 double walkS = clock.Elapsed.TotalSeconds;
 
                 // 2. Their triangles, voxelized in the frame.
+                Profiler.Phase("tessellate_and_voxelize").Count = leaves.Count;
                 var grid = new VoxelGrid
                 {
                     Ox = region[0], Oy = region[1], Oz = region[2], R = res,
@@ -783,8 +785,10 @@ namespace SolidworksExecution.Services
                     var xf = XformOf(comp);
                     string skip;
                     float[] tris;
+                    var tessTally = Profiler.Tally("ComponentTriangles");
                     try { tris = ComponentTriangles(asm, ref comp, leaf.Path, leaf.Box, ref xf, st, out skip); }
                     catch (Exception ex) { tris = null; skip = ex.Message; }
+                    tessTally.Dispose();
                     if (tris == null)
                     {
                         if (skip != null && skip.IndexOf("lightweight", StringComparison.OrdinalIgnoreCase) >= 0
@@ -794,11 +798,13 @@ namespace SolidworksExecution.Services
                     }
                     if (xf == null) { if (noTess.Count < 50) noTess.Add(new JObject { ["component"] = leaf.Path, ["reason"] = "no transform" }); continue; }
                     trianglesRead += tris.Length / 9;
-                    int n = grid.Mark(tris, ComposeToFrame(xf, frameXf), ++id);
+                    int n;
+                    using (Profiler.Tally("voxelize")) n = grid.Mark(tris, ComposeToFrame(xf, frameXf), ++id);
                     if (n > 0) perComp.Add(new KeyValuePair<string, int>(leaf.Path, n));
                 }
 
                 // 3. Dilation, run-length encoding.
+                Profiler.Phase("dilate_and_encode");
                 int before = 0;
                 for (int i = 0; i < total; i++) if (grid.Owner[i] != 0) before++;
                 bool[] occ = null;
@@ -817,6 +823,7 @@ namespace SolidworksExecution.Services
                 foreach (var kv in perComp.OrderByDescending(kv => kv.Value).Take(200))
                     comps.Add(new JObject { ["component"] = kv.Key, ["voxels"] = kv.Value });
 
+                Profiler.Phase(null);
                 var result = new JObject
                 {
                     ["frame"] = frameXf == null ? "world" : frameName,

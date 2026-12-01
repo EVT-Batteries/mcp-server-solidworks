@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
+using SolidworksExecution.Infrastructure;
 using SolidworksExecution.Models;
 
 
@@ -72,9 +73,11 @@ namespace SolidworksExecution.Services
                         // ShowConfiguration2 returns false for the configuration that is already active.
                         if (string.Equals((doc.GetActiveConfiguration() as IConfiguration)?.Name, name, StringComparison.Ordinal))
                             break;
+                        Profiler.Phase("ShowConfiguration2", name);
                         if (string.IsNullOrEmpty(name) || !doc.ShowConfiguration2(name))
                             return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                                 "ACTIVATE_FAILED", $"Could not activate configuration '{name}'.");
+                        Profiler.Phase("EditRebuild3");
                         doc.EditRebuild3();
                         changed = true;
                         break;

@@ -21,11 +21,13 @@ from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.shared.exceptions import MCPError
 from config import LONG_HTTP_TIMEOUT
 from execution_client import call_tool, get_state, ensure_ready as _ensure_ready, ExecutionLayerError
+from execution_client import get_activity as _get_activity
 from response_mapper import CadOperationError, map_response
 import assembly_math as am
 import bundle_lengths as _bundle_lengths
 import corridor as _corridor
 import grid_probe as _grid_probe
+import profiler as _prof
 import sw_activity as _swa
 import wire_lengths as _wl
 # NOTE: pycompiler is reached via `from ir_execution_port import run_feature_graph` imported
@@ -86,15 +88,17 @@ def _tool_with_errors(*dargs, **dkwargs):
     def decorate(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            try:
-                return fn(*args, **kwargs)
-            except (ToolError, MCPError):
-                raise
-            except Exception as exc:  # noqa: BLE001 - the point is to pass every error on
-                text = str(exc) or repr(exc)
-                if not isinstance(exc, RuntimeError):
-                    text = f"{type(exc).__name__}: {text}"
-                raise ToolError(text) from exc
+            # SOLIDPILOT_PROFILE=1: one JSON line per tool call (profiler.py); a no-op otherwise.
+            with _prof.tool_call(fn.__name__, fn, args, kwargs):
+                try:
+                    return fn(*args, **kwargs)
+                except (ToolError, MCPError):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - the point is to pass every error on
+                    text = str(exc) or repr(exc)
+                    if not isinstance(exc, RuntimeError):
+                        text = f"{type(exc).__name__}: {text}"
+                    raise ToolError(text) from exc
 
         _TOOL_FUNCS[fn.__name__] = wrapper
         return register(wrapper)
@@ -142,6 +146,8 @@ def _timeout_for(tool_name: str) -> float | None:
 # times out nor blocks the conversation. Inside a job every HTTP wait is JOB_HTTP_TIMEOUT.
 JOB_HTTP_TIMEOUT = float(os.getenv("JOB_HTTP_TIMEOUT", "14400"))
 _JOB_TIMEOUT: contextvars.ContextVar = contextvars.ContextVar("solidpilot_job_timeout", default=None)
+# The job a thread runs (None outside a job): a composite's current step is noted on it.
+_JOB_ID: contextvars.ContextVar = contextvars.ContextVar("solidpilot_job_id", default=None)
 _jobs: dict = {}
 _jobs_lock = threading.Lock()
 
@@ -309,6 +315,8 @@ def ensure_ready() -> str:
 # ---------------------------------------------------------------------------
 def _run_job(job_id: str, fn, kwargs: dict) -> None:
     _JOB_TIMEOUT.set(JOB_HTTP_TIMEOUT)
+    _JOB_ID.set(job_id)
+    _prof.set_job(job_id)
     job = _jobs[job_id]
     try:
         job["result"] = fn(**kwargs)
@@ -363,6 +371,9 @@ def _watch_dialogs(job_id: str, rules: list, every_s: float, pid: int | None) ->
                         "click_returned": res.get("click_returned")})
                     clicked = True
                     break
+                # Why this rule did not click (shown with a dialog that stays unanswered).
+                rule["last_miss"] = res.get("reason") if res.get("reason") == "no_dialog" \
+                    else f"{res.get('reason')}: {res.get('detail')}"
                 open_now = res.get("dialogs") or []
             if clicked:
                 done.wait(min(every_s, 2.0))
@@ -377,8 +388,12 @@ def _watch_dialogs(job_id: str, rules: list, every_s: float, pid: int | None) ->
                     continue   # progress windows: nothing to answer
                 key = f"{d.get('title')} [{'|'.join(d['buttons'])}]"
                 keys.add(key)
-                job["unanswered"].setdefault(key, {"dialog": d.get("title"), "text": d.get("text"),
-                                                   "buttons": d["buttons"], "first_seen_s": now})
+                entry = job["unanswered"].get(key)
+                if entry is None or not entry.get("open"):
+                    # A prompt of the same kind that comes back later counts from its new start.
+                    job["unanswered"][key] = {"dialog": d.get("title"), "text": d.get("text"),
+                                              "buttons": d["buttons"], "first_seen_s": now,
+                                              "times_seen": (entry or {}).get("times_seen", 0) + 1}
             for key, entry in job["unanswered"].items():
                 entry["open"] = key in keys
             done.wait(every_s)
@@ -447,12 +462,61 @@ def _job_dialog_notes(job: dict) -> str:
     if not job.get("auto_answer"):
         return ""
     text = f" | answered={json.dumps(job['answered'], separators=(',', ':'))}"
-    waiting = [f"'{e['dialog']}' [{', '.join(e['buttons'])}] since {e['first_seen_s']} s"
+    now = time.time() - job["started"]
+    waiting = [f"'{e['dialog']}' [{', '.join(e['buttons'])}] open {max(0.0, now - e['first_seen_s']):.0f} s "
+               f"(first seen {e['first_seen_s']} s into the job)"
                for e in job["unanswered"].values() if e.get("open")]
     if waiting and job["status"] == "running":
         text += " | waiting_on_dialog=" + "; ".join(waiting)
+        # Why no rule clicked: used up (max), or the reason of its last try.
+        text += " | rules=" + "; ".join(
+            f"'{r['contains']}'->{r['button']} used {r['used']}/{r['max']}"
+            + (f", last try {r['last_miss']}" if r.get("last_miss") and r["used"] < r["max"] else "")
+            for r in job["auto_answer"])
     if job.get("watch_error"):
         text += f" | watch_error={job['watch_error']}"
+    return text
+
+
+def _job_step_note(job: dict) -> str:
+    """' | step=<name> (<s> s) | last_step=<name> (<s> s)': where a composite tool (route_follow,
+    check_plan) is in its own sequence ('' for a tool without steps)."""
+    text = ""
+    step = job.get("step")
+    if step:
+        text += f" | step={step[0]} ({time.time() - step[1]:.0f} s)"
+    last = job.get("last_step")
+    if last:
+        text += f" | last_step={last[0]} ({last[1]} s)"
+    return text
+
+
+def _server_activity_note() -> str:
+    """' | server=...': the execution server's account of its SolidWorks worker (GET
+    api/tool/activity: answered at once, never touches SolidWorks): the running call, the phase
+    it is in and for how long, the phase that ended last. '' when the server is down or was
+    built before the endpoint."""
+    a = _get_activity()
+    if not a:
+        return ""
+    if not a.get("busy"):
+        last = a.get("lastCall") or {}
+        tail = (f" (last call {last.get('tool')}: {(last.get('ms') or 0) / 1000.0:.1f} s, "
+                f"ended {last.get('endedS')} s ago)") if last else ""
+        held = f", worker held by {a['workerCall']}" if a.get("workerCall") else ""
+        return f" | server=idle{held}{tail}"
+    text = f" | server={a.get('tool')} running {a.get('runningS')} s"
+    if a.get("phase"):
+        detail = f" [{a['phaseDetail']}]" if a.get("phaseDetail") else ""
+        text += f", phase={a.get('phasePath') or a['phase']}{detail} for {a.get('phaseS')} s"
+    else:
+        text += ", between phases"
+    if a.get("lastPhase"):
+        text += (f", last_phase={a['lastPhase']} ({(a.get('lastPhaseMs') or 0) / 1000.0:.1f} s, "
+                 f"ended {a.get('lastPhaseEndedS')} s ago)")
+    text += f", phases_started={a.get('spansDone')}"
+    if a.get("waiting"):
+        text += f", calls_waiting={a['waiting']}"
     return text
 
 
@@ -462,9 +526,14 @@ def job_status(job_id: str = "", wait_s: Annotated[float, Field(ge=0, le=600)] =
     job_id: the job; empty = list every job of this adapter (id, tool, status, elapsed).
     wait_s: wait up to this many seconds for the job to finish before answering (0 = answer now).
     Returns RUNNING with the elapsed time, or DONE with the tool's own result text, or FAILED
-    with its error. A job started with auto_answer also reports answered (each click: time,
-    rule, button, dialog, dialog_closed) and, while running, waiting_on_dialog (open dialogs with
-    buttons that no rule answered: answer them with answer_dialog or ask the user)."""
+    with its error. RUNNING also reports where the work is: step / last_step (a composite tool's
+    own steps) and server (the execution server's running call, its current phase and for how
+    long, the phase that ended last, phases_started: a count that grows = working; one COM phase
+    that keeps growing = SOLIDWORKS computing or waiting on a dialog, which sw_activity tells
+    apart). A job started with auto_answer also reports answered (each click: time, rule, button,
+    dialog, dialog_closed) and, while running, waiting_on_dialog (open dialogs with buttons that
+    no rule answered, how long each has been open, and per rule its uses and why its last try
+    did not click: answer them with answer_dialog or ask the user)."""
     if not job_id:
         if not _jobs:
             return "NO JOBS"
@@ -481,7 +550,8 @@ def job_status(job_id: str = "", wait_s: Annotated[float, Field(ge=0, le=600)] =
     elapsed = round((job["finished"] or time.time()) - job["started"])
     notes = _job_dialog_notes(job)
     if job["status"] == "running":
-        return f"RUNNING | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s{notes}"
+        return (f"RUNNING | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s"
+                f"{_job_step_note(job)}{_server_activity_note()}{notes}")
     if job["status"] == "failed":
         raise ToolError(f"FAILED | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s{notes} | {job['error']}")
     return f"DONE | job_id={job_id} | tool={job['tool']} | elapsed={elapsed} s{notes} | {job['result']}"
@@ -506,11 +576,15 @@ def sw_activity(cpu_window_s: Annotated[float, Field(ge=0, le=60)] = 1.0, dialog
     no grab. Delete the image after reading it.
     pid: 0 = every SOLIDWORKS process (ensure_ready reports the attached one). Use during a
     start_job job to tell 'working' (CPU busy, no dialog) from 'waiting' (CPU ~0, a dialog or a
-    PropertyManager title) and answer prompts with answer_dialog."""
+    PropertyManager title) and answer prompts with answer_dialog. A last line 'server=...' gives
+    the execution server's own account when it answers: the running call, the phase it is in
+    and for how long, the phase that ended last (see job_status)."""
     try:
-        return _swa.format_activity(_swa.sw_activity(cpu_window_s, dialogs, grab_path, pid or None))
+        text = _swa.format_activity(_swa.sw_activity(cpu_window_s, dialogs, grab_path, pid or None))
     except (OSError, ValueError) as exc:
         raise ToolError(f"sw_activity: {exc}") from exc
+    server = _server_activity_note()
+    return text + ("\n" + server[3:] if server else "")
 
 
 @mcp.tool(structured_output=False)
@@ -3225,11 +3299,12 @@ def _clearance_grid(points: str, diameter: float, bend_radius: float, bend_radii
         xf = _component_transforms([frame_component])[frame_component]["transform"]
     path = os.path.abspath(grid_file.strip())
     try:
-        res = _grid_probe.probe_grid(
-            path, points=points, paths=paths, paths_file=paths_file.strip() or None,
-            names=names.strip() or None, diameter=diameter, bend_radius=bend_radius,
-            bend_radii=bend_radii, margin=clearance, step_mm=step_mm, frame_transform=xf,
-            ignore_ends_mm=ignore_ends_mm, limit=limit)
+        with _prof.step("grid_probe"):
+            res = _grid_probe.probe_grid(
+                path, points=points, paths=paths, paths_file=paths_file.strip() or None,
+                names=names.strip() or None, diameter=diameter, bend_radius=bend_radius,
+                bend_radii=bend_radii, margin=clearance, step_mm=step_mm, frame_transform=xf,
+                ignore_ends_mm=ignore_ends_mm, limit=limit)
     except (_grid_probe.GridProbeError, OSError) as exc:
         raise ToolError(f"check_path_clearance: {exc}") from exc
     res["grid_file"] = path
@@ -3358,12 +3433,20 @@ class _StepTimer:
     @contextlib.contextmanager
     def step(self, name: str):
         start = time.perf_counter()
+        job = _jobs.get(_JOB_ID.get() or "")
+        if job is not None:   # job_status shows the step a running job is in
+            job["step"] = (name, time.time())
         try:
-            yield
+            with _prof.step(name):
+                yield
         except Exception as exc:
             self._add(name, start)
             raise ToolError(f"{exc} | {self.tool} failed in step {name} | "
                             f"timings_s={json.dumps(self.result())}") from exc
+        finally:
+            if job is not None:
+                job["step"] = None
+                job["last_step"] = (name, round(time.perf_counter() - start, 1))
         self._add(name, start)
 
     def _add(self, name: str, start: float) -> None:
@@ -4155,7 +4238,8 @@ def find_corridor(
     if grid_file.strip():
         used_grid_file = os.path.abspath(grid_file.strip())
         try:
-            grid = am.load_json_arg(used_grid_file, "grid_file")
+            with _prof.step("load_grid"):
+                grid = am.load_json_arg(used_grid_file, "grid_file")
         except (ValueError, json.JSONDecodeError) as exc:
             raise ToolError(f"find_corridor: {exc}") from exc
         if not isinstance(grid, dict):
@@ -4183,11 +4267,12 @@ def find_corridor(
                 json.dump(grid, fh, separators=(",", ":"))
 
     try:
-        res = _corridor.plan_corridor(
-            grid, start_v, start_dir_v, end_v, end_dir_v,
-            diameter=diameter, bend_radius=bend_radius, clearance=clearance,
-            lead=lead, max_candidates=max_candidates, time_budget_s=time_budget_s,
-        )
+        with _prof.step("corridor_search"):
+            res = _corridor.plan_corridor(
+                grid, start_v, start_dir_v, end_v, end_dir_v,
+                diameter=diameter, bend_radius=bend_radius, clearance=clearance,
+                lead=lead, max_candidates=max_candidates, time_budget_s=time_budget_s,
+            )
     except _corridor.CorridorError as exc:
         raise ToolError(f"find_corridor: {exc}") from exc
 

@@ -59,6 +59,42 @@ returns the real result, marked `recovered_after_timeout_s`. It still fails (TIM
 reason) on an older server (404), an unknown call (server restarted) or a call still running at
 the end of the wait.
 
+## Phases, activity and the profiling mode
+
+`Infrastructure/Profiler.cs` records the phases of the call running on the STA thread. A tool
+method marks them; the same marks serve two readers.
+
+- **Marking** (STA thread only, calls from other threads are ignored):
+  `using (Profiler.Span("name")) { ... }` for a nested block; `Profiler.Phase("ExitRoute");` for
+  a linear step (it ends the previous `Phase` of the same block, `Phase(null)` only ends);
+  `using (Profiler.Tally("GetModelDoc2")) ...` for the per-item cost of a loop (summed by name,
+  no span). Name a phase after the COM call it waits on when it is one call. A helper that uses
+  `Phase` opens its own `Span` first (or its phases end the caller's), and a nested tool method
+  (`check_path_clearance` calling `CheckInterference`) is called inside a `Span`. `.Count` =
+  items handled, the second argument = a short detail (a path or configuration name, never a
+  file path). A span left open by an early return is closed by the block around it.
+- **Activity (always on)**: `GET /api/tool/activity` answers at once, without the STA thread:
+  `{busy, tool, operationId, runningS, phase, phasePath, phaseDetail, phaseS, lastPhase,
+  lastPhaseMs, lastPhaseEndedS, spansDone, waiting, workerCall, lastCall {tool, ms, endedS}}`.
+  `job_status` (RUNNING) and `sw_activity` print it as `server=...`; `job_status` adds the
+  composite's own `step` / `last_step` (`_StepTimer`). Reading it: `spansDone` growing = the
+  call moves; one COM phase growing = SOLIDWORKS computes or waits on a dialog, and only
+  `sw_activity` (dialogs, `ui_responding`, CPU) tells those two apart; `between phases` = the
+  server's own code runs.
+- **Profiling (opt-in)**: `SOLIDPILOT_PROFILE=1` in the adapter's environment (the MCP entry's
+  `env`, or `adapters/claude/.env`), optional `SOLIDPILOT_PROFILE_DIR` (default
+  `<TEMP>/solidpilot_profile`). The adapter then sends `profile: true` with every request, the
+  server returns `profile {queue_ms, exec_ms, spans, tallies}` in the response, and
+  `adapters/claude/profiler.py` writes one JSON line per MCP tool call (one file per adapter
+  start): tool, argument digest (file paths cut to their base name), start, `dur_ms`, status,
+  job id, adapter `steps`, and `calls` (each execution-server call with its spans). Off, the
+  hooks cost one attribute test and the server collects nothing. `SOLIDPILOT_PROFILE=1` in the
+  server's own environment profiles every request (direct `SwCall` tests).
+  `python adapters/claude/profile_summary.py [file | dir]` prints per-tool, per-server-call,
+  per-phase (total and self), per-tally and per-step totals, counts, p50 and max.
+- An execution server built before the profiler ignores `profile` and has no activity endpoint
+  (the adapter then prints no `server=` note and writes lines without spans).
+
 ## Adapter errors
 
 The MCP SDK (v2) shows the model only the text of a `ToolError`; any other exception becomes

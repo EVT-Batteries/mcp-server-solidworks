@@ -24,6 +24,11 @@ namespace SolidworksExecution.Models
         public object ResultGeometry { get; set; }
 
         public ExecutionError Error { get; set; }
+
+        // Phase spans of the call ({queue_ms, exec_ms, spans, tallies?}), only when the request
+        // asked for them (profile: true) or the server runs with SOLIDPILOT_PROFILE=1.
+        [JsonProperty("profile", NullValueHandling = NullValueHandling.Ignore)]
+        public object Profile { get; set; }
     }
 
     public class ExecutionError

@@ -42,6 +42,39 @@ Get-Process SolidworksExecution -ErrorAction SilentlyContinue | Stop-Process   #
   `ruff format` on it rewrites thousands of lines.
 - Inside the C# server, `Environment` is ambiguous with `SolidWorks.Interop.sldworks.Environment`:
   write `System.Environment`.
+- While another session drives the running server, check that the sources compile without
+  MSBuild (the `/p:OutDir` build above still writes `obj/`): run `Roslyn\csc.exe` from the Build
+  Tools with `/target:library /langversion:7.3 /out:<scratch dir>\check.dll`, the `Compile`
+  items of the `.csproj` as sources, its `HintPath`s as `/reference:` (`/link:` for the
+  reference with `EmbedInteropTypes`) and the .NET Framework 4.8 reference assemblies.
+
+## Profiling a session
+
+Where the time of a slow tool goes (phases and the mode itself: `architecture.md`):
+
+1. Set `SOLIDPILOT_PROFILE=1` (and, to choose the folder, `SOLIDPILOT_PROFILE_DIR`) in the MCP
+   entry's `env` or in `adapters/claude/.env`, then restart the MCP (the adapter reads it at
+   start). The execution server needs no setting: each request asks for its spans.
+2. Run the calls to measure; composites and long calls through `start_job`, watching
+   `job_status` (`step`, `server=... phase=...`).
+3. `uv run --no-project python adapters/claude/profile_summary.py` (newest file of the profile
+   folder; a file or folder as argument; `--tool route_follow`, `--top 0`, `--json`).
+4. Read the PHASES table by `self_s`: a COM-named phase (`EditRebuild3`, `RouteWires`,
+   `GetInterferences`, `ImportFromToList`) is SOLIDWORKS' own time; `list_*`, `find_*`,
+   `collect_*` phases and the tallies (`GetModelDoc2`, `FindComponentByName`, `ComponentPath`)
+   are cross-process object traffic the server can cut; `(unattributed)` is code no phase covers
+   yet: add phases there before optimising.
+5. Switch the mode off again (remove the variable, restart the MCP) and delete the profile
+   files: they hold component, route and configuration names of the model that was open.
+
+A benchmark that fits in ten minutes, on a local copy with one small route (a few wires): each
+call once with profiling on, then the summary. `open_document`; `component_status` of three
+named components, then of the whole assembly (`limit=5`); `routing_status(route)`;
+`check_rebuild`; `occupancy_grid` of a 100 mm box at 2 mm, twice (the second run shows the
+tessellation cache); `check_plan(probe='grid')` and `check_plan(probe='live')` on the route's
+plan; `start_job(route_follow, reimport=True, draw=True)` with `job_status` every 20 s; close
+without saving. Compare `exec_s` with `total_s` per tool (the rest is adapter and HTTP), and the
+largest `self_s` phases with the same run after a change.
 
 ## Testing before the MCP is restarted
 

@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
+using SolidworksExecution.Infrastructure;
 using SolidworksExecution.Models;
 
 namespace SolidworksExecution.Services
@@ -80,6 +81,7 @@ namespace SolidworksExecution.Services
                 try { asmWasDirty = asmDoc.GetSaveFlag(); } catch { }
 
                 // 1. The probe part: one sweep per path, in assembly coordinates.
+                Profiler.Phase("NewDocument", "probe part");
                 string template = _solidWorks.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplatePart);
                 if (string.IsNullOrEmpty(template) || !File.Exists(template))
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
@@ -88,6 +90,7 @@ namespace SolidworksExecution.Services
                 if (probeDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "DOCUMENT_CREATION_FAILED", "Could not create the temporary probe part.");
+                Profiler.Phase("build_sweeps").Count = paths.Count;
                 var buildWarnings = new JArray();
                 var expected = new List<double>();
                 var unswept = new JArray();
@@ -95,13 +98,17 @@ namespace SolidworksExecution.Services
                 {
                     // A path whose sweep fails is reported (unswept_paths) and left out, instead of
                     // failing the whole probe: callers used to retry without it, one call each.
-                    string err = BuildProbeSweep(probeDoc, paths[i], i, buildWarnings, out double len);
+                    string err;
+                    double len;
+                    using (Profiler.Span("probe_path", i.ToString()))
+                        err = BuildProbeSweep(probeDoc, paths[i], i, buildWarnings, out len);
                     if (err != null) unswept.Add(new JObject { ["path"] = i, ["error"] = err });
                     expected.Add(len);
                 }
                 if (unswept.Count == paths.Count)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "PROBE_FAILED",
                         "no path could be swept: " + string.Join("; ", unswept.Select(u => $"path {u["path"]}: {u["error"]}")));
+                Profiler.Phase("SaveAs3", "probe part");
                 string dir = Path.Combine(Path.GetTempPath(), "solidpilot_probe");
                 Directory.CreateDirectory(dir);
                 // SolidWorks keeps a removed component's model in memory, so the previous probe file
@@ -115,6 +122,7 @@ namespace SolidworksExecution.Services
 
                 // 2. Insert it at the assembly origin (AddComponent5 centres the bounding box: set the
                 // transform to the identity afterwards).
+                Profiler.Phase("AddComponent5", "probe part");
                 int actErr = 0;
                 _solidWorks.ActivateDoc3(asmTitle, false, 1 /* swDontRebuildActiveDoc */, ref actErr);
                 probeComp = asm.AddComponent5(probePath, 0, "", false, "", 0, 0, 0);
@@ -125,6 +133,7 @@ namespace SolidworksExecution.Services
                 string probeName = probeComp.Name2;
 
                 // 3. The check itself: check_interference on the probe component.
+                Profiler.Phase(null);
                 var ci = new JObject
                 {
                     ["components"] = new JArray(probeName),
@@ -134,16 +143,19 @@ namespace SolidworksExecution.Services
                     ["ignore_same_parent"] = ignoreSameParent,
                     ["limit"] = 500,
                 };
-                var inner = CheckInterference(new ToolRequest
-                {
-                    OperationId = Guid.NewGuid().ToString(),
-                    Tool = "check_interference",
-                    StateVersion = _guard.GetCurrentStateVersion(),
-                    Params = ci,
-                });
+                ExecutionResponse inner;
+                using (Profiler.Span("check_interference"))
+                    inner = CheckInterference(new ToolRequest
+                    {
+                        OperationId = Guid.NewGuid().ToString(),
+                        Tool = "check_interference",
+                        StateVersion = _guard.GetCurrentStateVersion(),
+                        Params = ci,
+                    });
                 if (inner.Status != "COMPLETED")
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         inner.Error?.Code ?? "CHECK_FAILED", "Interference check on the probe failed: " + inner.Error?.Message);
+                Profiler.Phase("collect_hits");
                 var ir = JObject.Parse(inner.CadState.Features[0]);
 
                 // 4. Hits mapped onto the path: the leg nearest to the centre of each overlap box.
@@ -220,6 +232,7 @@ namespace SolidworksExecution.Services
                 result["cleanup"] = cleanup;
 
                 // Clean up before answering, so the response describes the final state.
+                Profiler.Phase(null);
                 if (!keep) CleanupProbe(asmDoc, ref probeComp, ref probeDoc, probePath, cleanup);
                 return ReadOnlyResponse(request, asmDoc, result);
             }
@@ -238,6 +251,12 @@ namespace SolidworksExecution.Services
         }
 
         private void CleanupProbe(IModelDoc2 asmDoc, ref IComponent2 comp, ref IModelDoc2 probeDoc, string probePath, JArray log)
+        {
+            using (Profiler.Span("cleanup_probe"))
+                CleanupProbeCore(asmDoc, ref comp, ref probeDoc, probePath, log);
+        }
+
+        private void CleanupProbeCore(IModelDoc2 asmDoc, ref IComponent2 comp, ref IModelDoc2 probeDoc, string probePath, JArray log)
         {
             if (comp != null && asmDoc != null)
             {
@@ -325,6 +344,7 @@ namespace SolidworksExecution.Services
         private string BuildProbeSweep(IModelDoc2 doc, ProbePath path, int index, JArray warnings, out double length)
         {
             length = 0;
+            Profiler.Phase("draw_sketch");
             var sm = doc.SketchManager;
             sm.Insert3DSketch(true);
             var active = sm.ActiveSketch;
@@ -352,6 +372,7 @@ namespace SolidworksExecution.Services
             doc.ClearSelection2(true);
             var feat = string.IsNullOrEmpty(sketchName) ? null : FindFeatureByName(doc, sketchName, null);
             if (feat == null) return "the path sketch was not created";
+            Profiler.Phase("CreateFeature", "sweep");
             var fm = doc.FeatureManager;
             var def = fm.CreateDefinition(SwFmSweep) as ISweepFeatureData;
             if (def == null) return "CreateDefinition(sweep) returned null";
