@@ -23,10 +23,12 @@ swconst type at runtime: that DLL is not shipped in `bin/Debug`). API help files
 $msb = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
 $sln = "<fork>\execution\solidworks\SolidworksExecution.sln"
 & $msb $sln /t:Restore /p:RestorePackagesConfig=true          # once per clone (packages/ is ignored)
-& $msb $sln /t:Build /p:Configuration=Debug /p:OutDir=<scratch dir>\   # compile check, server keeps running
-Get-Process SolidworksExecution -ErrorAction SilentlyContinue | Stop-Process   # it locks its exe
-& $msb $sln /t:Build /p:Configuration=Debug                     # into bin/Debug
 ```
+
+Then build with the skill's `scripts/build.ps1` (compile check; `-Install` stops the server and
+builds into `bin/Debug`; `-KeepPrevious <dir>` keeps the old exe for an A/B, run it with
+`scripts/ab_server.ps1 -Exe <dir>/SolidworksExecution.exe`). It finds MSBuild through `vswhere`
+(or the `MSBUILD` variable) and exits 1 on a compile error.
 
 - MSBuild ships with Visual Studio Build Tools; building needs the .NET Framework 4.8 targeting
   pack. The commands run from any directory.
@@ -70,10 +72,10 @@ Where the time of a slow tool goes (phases and the mode itself: `architecture.md
 Compare builds as an A/B in one quiet session, never against numbers from another day: the same
 cross-process call costs ~15x more while SOLIDWORKS does other work (a large assembly being
 opened in its window took a 6 s call to 34-47 s), and identical calls still vary 2-3x per
-phase. Keep the previous exe (`git show HEAD:<bin/Debug path>` into a copy of a scratch build
-folder), stop the server, start that exe by hand, run the call two or three times, stop it, let
-the adapter start `bin/Debug` again, run the same calls, and compare the full results (sort lists
-whose order follows SOLIDWORKS' component order). Without the MCP, run the calls with
+phase. Build with `scripts/build.ps1 -Install -KeepPrevious <dir>`, switch with
+`scripts/ab_server.ps1 -Exe <dir>/SolidworksExecution.exe` / `scripts/ab_server.ps1`, alternate
+the builds (A B A B, two runs each at least), and compare the full results (sort lists whose
+order follows SOLIDWORKS' component order). Without the MCP, run the calls with
 `adapters/claude/tool_call.py ... --profile <folder> --repeat N --out <file>` (below).
 
 A benchmark that fits in ten minutes, on a local copy with one small route (a few wires): each

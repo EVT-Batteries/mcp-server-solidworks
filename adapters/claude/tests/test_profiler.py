@@ -32,8 +32,9 @@ SERVER_PROFILE = {
 
 @pytest.fixture
 def profiling(tmp_path):
-    profiler.configure(True, tmp_path)
-    yield tmp_path
+    folder = tmp_path / "profiles"  # tmp_path also holds the test's adapter.log
+    profiler.configure(True, folder)
+    yield folder
     profiler.configure(False)
 
 

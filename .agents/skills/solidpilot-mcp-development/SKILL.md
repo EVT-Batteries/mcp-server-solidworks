@@ -57,6 +57,18 @@ description: >-
   `SolidWorks.Interop.sldworks.Environment`).
 - **Never name a PowerShell helper `sp`** (built-in alias) or print with `Write-Output` inside a
   helper that returns a value.
+- **One user of the execution server at a time.** Before `build.ps1 -Install` or `ab_server.ps1`
+  (both stop the server), read `/health` (active document) and `/api/tool/activity` (`busy`,
+  `lastCall`): another session may hold documents open through it. Ask before stopping it.
+- **Test an adapter change only through an adapter that has it.** The MCP adapter loads
+  `server.py` once: an MCP restart in another session's window restarts THAT session's adapter,
+  not this one's. Compare the adapter's start time with the change (the profile file name and
+  the `adapter.log` lines carry its PID; `Get-CimInstance Win32_Process` its start), or run the
+  working tree with `adapters/claude/tool_call.py`. A stale adapter drops unknown parameters
+  silently and an old default looks like a bug.
+- **`adapter.log` holds only real calls**: the tests log into their own folder (autouse fixture
+  in `tests/conftest.py`). Keep new tests on it; fake calls in the real log read like another
+  session driving SOLIDWORKS.
 - **Keep this fork project-agnostic**: code, tool descriptions, contract, tests, README,
   `TODO.md`, `HANDOVER.md` and this skill name no project, company, user, path or part number
   (neutral names such as `Plug-1`); workspace settings go in configuration, not code. `git grep`
@@ -88,11 +100,11 @@ description: >-
 ## Build and test (happy path)
 
 ```powershell
-$msb = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
-$sln = "<fork>\execution\solidworks\SolidworksExecution.sln"
-& $msb $sln /t:Build /p:Configuration=Debug /p:OutDir=<scratch dir>\   # compile check, server keeps running
-Get-Process SolidworksExecution -ErrorAction SilentlyContinue | Stop-Process   # it locks its exe
-& $msb $sln /t:Build /p:Configuration=Debug                     # into bin/Debug
+scripts/build.ps1             # compile check in a scratch folder; the running server keeps running
+scripts/build.ps1 -Install    # check, stop the server (it locks its exe), build into bin/Debug
+scripts/build.ps1 -Install -KeepPrevious $env:TEMP/sp_old   # keep the old exe for an A/B
+scripts/ab_server.ps1 -Exe $env:TEMP/sp_old/SolidworksExecution.exe   # run the old build ...
+scripts/ab_server.ps1         # ... and back to bin/Debug
 ```
 
 - Package restore (once per clone), the targeting pack and the Python test command are in
