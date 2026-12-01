@@ -181,26 +181,14 @@ namespace SolidworksExecution.Services
 
                 var routes = new JArray();
                 var listPhase = Profiler.Phase("list_route_assemblies");
-                if (asm.GetComponents(false) is object[] all)
-                {
-                    listPhase.Count = all.Length;
-                    foreach (var c in all)
+                var routeComps = RouteComponents(asm, out int listed);
+                foreach (var comp in routeComps)
+                    routes.Add(new JObject
                     {
-                        var comp = c as IComponent2;
-                        if (comp == null) continue;
-                        IAssemblyDoc sub;
-                        using (Profiler.Tally("GetModelDoc2")) sub = comp.GetModelDoc2() as IAssemblyDoc;
-                        if (sub == null) continue;
-                        bool isRoute = false;
-                        try { isRoute = sub.IsRouteAssembly(); } catch { }
-                        if (!isRoute) continue;
-                        routes.Add(new JObject
-                        {
-                            ["component"] = ComponentPath(comp),
-                            ["file"] = comp.GetPathName(),
-                        });
-                    }
-                }
+                        ["component"] = ComponentPath(comp),
+                        ["file"] = comp.GetPathName(),
+                    });
+                listPhase.Count = listed;
                 result["route_assemblies"] = routes;
                 Profiler.Phase(null);
 
@@ -246,13 +234,14 @@ namespace SolidworksExecution.Services
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "COMPONENT_NOT_FOUND", ComponentNotFoundMessage(asm, routeName));
                     Profiler.Phase(null);
-                    var rj = ReadElectricalRoute(doc, asm, comp, p?.Value<double?>("max_kink_deg") ?? 15.0);
+                    var read = new RouteReadData();
+                    var rj = ReadElectricalRoute(doc, asm, comp, p?.Value<double?>("max_kink_deg") ?? 15.0, read);
                     var terms = ParseTerminations(p?["terminations"]);
                     if (terms != null) ApplyTerminations(rj, terms);
                     if (p?.Value<bool?>("check_stubs") ?? false)
                     {
                         Profiler.Phase("stub_check");
-                        try { rj["stub_check"] = RouteStubs(asm, comp, rj, p?.Value<double?>("stub_tolerance_mm") ?? 0.05); }
+                        try { rj["stub_check"] = RouteStubs(asm, comp, rj, p?.Value<double?>("stub_tolerance_mm") ?? 0.05, read.SketchSegments); }
                         catch (Exception ex) { rj["stub_check"] = new JObject { ["error"] = ex.Message }; }
                     }
                     result["route"] = rj;
@@ -272,13 +261,22 @@ namespace SolidworksExecution.Services
         // Wires, cables and route segments of a route sub-assembly. The Routing API gives route
         // properties only while the route component is being edited: edit it, read, and return the
         // edit focus to the top assembly.
-        private JObject ReadElectricalRoute(IModelDoc2 top, IAssemblyDoc topAsm, IComponent2 routeComp, double maxKinkDeg = 15.0)
+        // What a route read fetched from SOLIDWORKS that a later step of the same call can reuse
+        // (the route is not changed in between): the route sketch read in bulk.
+        private sealed class RouteReadData
         {
-            using (Profiler.Span("read_route"))
-                return ReadElectricalRouteCore(top, topAsm, routeComp, maxKinkDeg);
+            public List<SketchSeg> SketchSegments;
         }
 
-        private JObject ReadElectricalRouteCore(IModelDoc2 top, IAssemblyDoc topAsm, IComponent2 routeComp, double maxKinkDeg)
+        private JObject ReadElectricalRoute(IModelDoc2 top, IAssemblyDoc topAsm, IComponent2 routeComp, double maxKinkDeg = 15.0,
+                                            RouteReadData data = null)
+        {
+            using (Profiler.Span("read_route"))
+                return ReadElectricalRouteCore(top, topAsm, routeComp, maxKinkDeg, data);
+        }
+
+        private JObject ReadElectricalRouteCore(IModelDoc2 top, IAssemblyDoc topAsm, IComponent2 routeComp, double maxKinkDeg,
+                                                RouteReadData data)
         {
             Profiler.Phase("EditAssembly", "into the route");
             var o = new JObject { ["component"] = ComponentPath(routeComp) };
@@ -298,6 +296,23 @@ namespace SolidworksExecution.Services
 
                 var wires = new JArray();
                 var wireObjs = new List<IWire>();
+                var wireIds = new Dictionary<IWire, int[]>(new RefComparer());
+                // Each route segment's sketch segments, fetched once per call: every returned
+                // COM object costs a cross-process round trip (656 objects ~10 s), and the bends
+                // and the segment table both need them. An error is kept and thrown to each user.
+                var segObjs = new Dictionary<int, Tuple<object, Exception>>();
+                object SketchSegmentsOf(int id)
+                {
+                    if (!segObjs.TryGetValue(id, out var v))
+                    {
+                        using (Profiler.Tally("GetSketchSegments(route segment)"))
+                            try { v = Tuple.Create((object)er.GetSketchSegments(id), (Exception)null); }
+                            catch (Exception ex) { v = Tuple.Create((object)null, ex); }
+                        segObjs[id] = v;
+                    }
+                    if (v.Item2 != null) throw v.Item2;
+                    return v.Item1;
+                }
                 var wiresPhase = Profiler.Phase("wires");
                 if (er.GetWires() is object[] ws)
                     foreach (var w in ws)
@@ -315,14 +330,17 @@ namespace SolidworksExecution.Services
                         // Always emit `segments` (empty = the wire runs through no route segment, e.g.
                         // detached stubs): callers tell "no path" from "no data" by the key.
                         var segIds = new JArray();
+                        int[] idArr = new int[0];
                         try
                         {
                             object so = wire.GetRouteSegmentIDs();
-                            if (so is int[] ids) foreach (var id in ids) segIds.Add(id);
-                            else if (so is object[] oids) foreach (var id in oids) segIds.Add(Convert.ToInt32(id));
+                            if (so is int[] ids) idArr = ids;
+                            else if (so is object[] oids) idArr = oids.Select(Convert.ToInt32).ToArray();
+                            foreach (var id in idArr) segIds.Add(id);
                         }
                         catch (Exception ex) { wj["segments_error"] = ex.Message; }
                         wj["segments"] = segIds;
+                        wireIds[wire] = idArr;
                         try
                         {
                             var errs = new JArray();
@@ -351,6 +369,7 @@ namespace SolidworksExecution.Services
 
                 // Kinks SOLIDWORKS does not check (nodes where a wire turns with no arc).
                 Profiler.Phase("wire_bends");
+                Dictionary<object, SketchSeg> index = null;   // the route sketch read in bulk
                 try
                 {
                     double[] R = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, T = { 0, 0, 0 };
@@ -368,7 +387,18 @@ namespace SolidworksExecution.Services
                     };
                     ISketch routeSketch = null;
                     try { routeSketch = RouteSketchOf(routeAsm as IModelDoc2); } catch { }
-                    var bends = WireBends(er, wireObjs, maxKinkDeg, Map, routeSketch);
+                    try
+                    {
+                        if (routeSketch != null)
+                        {
+                            var all = ReadSketchSegments(routeSketch);
+                            if (data != null) data.SketchSegments = all;
+                            index = SketchSegIndex(all);
+                        }
+                    }
+                    catch { index = null; }
+                    var bends = WireBends(wireObjs, maxKinkDeg, Map, index, SketchSegmentsOf,
+                        w => wireIds.TryGetValue(w, out var ids) ? ids : SegmentIdsOf(w));
                     var perWire = bends["per_wire"] as JObject;
                     bends.Remove("per_wire");
                     foreach (var wj in wires.OfType<JObject>())
@@ -391,12 +421,18 @@ namespace SolidworksExecution.Services
                         var sj = new JObject { ["id"] = id };
                         double len = 0;
                         int n = 0;
-                        if (er.GetSketchSegments(id) is object[] ss)
+                        if (SketchSegmentsOf(id) is object[] ss)
                             foreach (var s in ss)
                             {
                                 var seg = s as ISketchSegment;
                                 if (seg == null) continue;
-                                try { len += seg.GetLength(); n++; } catch { }
+                                // A line's length from the bulk read (same coordinates SOLIDWORKS
+                                // holds); arcs and anything not in the bulk read ask SOLIDWORKS.
+                                if (index != null && index.TryGetValue(s, out var known) && known.Kind == 0
+                                    && known.Start != null && known.End != null)
+                                { len += Dist(known.Start, known.End); n++; continue; }
+                                using (Profiler.Tally("GetLength"))
+                                    try { len += seg.GetLength(); n++; } catch { }
                             }
                         sj["sketch_segments"] = n;
                         sj["length_mm"] = Math.Round(len * 1000.0, 2);
@@ -692,18 +728,33 @@ namespace SolidworksExecution.Services
         }
 
         // Route sub-assemblies (IsRouteAssembly) anywhere under the assembly.
-        private static List<IComponent2> RouteComponents(IAssemblyDoc asm)
+        private static List<IComponent2> RouteComponents(IAssemblyDoc asm) => RouteComponents(asm, out _);
+
+        // listed: how many components were looked at (all of them, at every level).
+        private static List<IComponent2> RouteComponents(IAssemblyDoc asm, out int listed)
         {
             var list = new List<IComponent2>();
+            listed = 0;
             if (asm.GetComponents(false) is object[] all)
+            {
+                listed = all.Length;
                 foreach (var c in all)
                 {
                     var cc = c as IComponent2;
-                    var sub = cc?.GetModelDoc2() as IAssemblyDoc;
+                    if (cc == null) continue;
+                    // A part is never a route assembly: tell it by its file name (one string)
+                    // before asking for its document (a COM object, ~4 ms each: ~6 s per listing
+                    // of a 1,559-component assembly).
+                    string path = null;
+                    try { path = cc.GetPathName(); } catch { }
+                    if (path != null && path.EndsWith(".sldprt", StringComparison.OrdinalIgnoreCase)) continue;
+                    IAssemblyDoc sub;
+                    using (Profiler.Tally("GetModelDoc2")) sub = cc.GetModelDoc2() as IAssemblyDoc;
                     bool isRoute = false;
                     try { isRoute = sub != null && sub.IsRouteAssembly(); } catch { }
                     if (isRoute) list.Add(cc);
                 }
+            }
             return list;
         }
 
@@ -892,11 +943,13 @@ namespace SolidworksExecution.Services
         // length, and the open ends (end points used by one segment only).
         /// <summary>Current [x, y, z] (m, sketch = route coordinates) of every non-construction
         /// line / arc end of the sketch.</summary>
-        private static List<double[]> SketchPointsOf(ISketch sk)
+        private static List<double[]> SketchPointsOf(ISketch sk) =>
+            sk == null ? new List<double[]>() : SketchPointsOf(ReadSketchSegments(sk));
+
+        private static List<double[]> SketchPointsOf(IEnumerable<SketchSeg> segs)
         {
             var list = new List<double[]>();
-            if (sk == null) return list;
-            foreach (var seg in ReadSketchSegments(sk))
+            foreach (var seg in segs)
             {
                 if (seg.Construction || seg.Kind < 0) continue;
                 list.Add(seg.Start); list.Add(seg.End);
@@ -1526,6 +1579,12 @@ namespace SolidworksExecution.Services
                     for (int ti = 0; ti < toggles.Length; ti++)
                     { prev[ti] = _solidWorks.GetUserPreferenceToggle(toggles[ti]); _solidWorks.SetUserPreferenceToggle(toggles[ti], false); }
                     sm.AddToDB = true;
+                    // No display update per sketch entity (the draw was ~0.2 s per point): new
+                    // entities are not shown until the end, the view is redrawn once after.
+                    bool prevDisplay = true, prevGraphics = true;
+                    var view = doc.ActiveView as IModelView;
+                    try { prevDisplay = sm.DisplayWhenAdded; sm.DisplayWhenAdded = false; } catch { }
+                    try { if (view != null) { prevGraphics = view.EnableGraphicsUpdate; view.EnableGraphicsUpdate = false; } } catch { view = null; }
                     var drawn = new JArray();
                     try
                     {
@@ -1544,6 +1603,8 @@ namespace SolidworksExecution.Services
                     {
                         sm.AddToDB = prevDb;
                         for (int ti = 0; ti < toggles.Length; ti++) _solidWorks.SetUserPreferenceToggle(toggles[ti], prev[ti]);
+                        try { sm.DisplayWhenAdded = prevDisplay; } catch { }
+                        try { if (view != null) { view.EnableGraphicsUpdate = prevGraphics; doc.GraphicsRedraw2(); } } catch { }
                     }
                     steps.Add(jobs.Count == 1 ? $"drew {jobs[0].Item2.Count} points" : $"drew {jobs.Count} polylines");
                     if (drawn.Count > 0) drawnPaths = drawn;
@@ -1895,15 +1956,7 @@ namespace SolidworksExecution.Services
                 }
                 Profiler.Phase("list_route_assemblies");
                 var routes = new JArray();
-                if (asm.GetComponents(false) is object[] all)
-                    foreach (var c in all)
-                    {
-                        var cc = c as IComponent2;
-                        var sub = cc?.GetModelDoc2() as IAssemblyDoc;
-                        bool isRoute = false;
-                        try { isRoute = sub != null && sub.IsRouteAssembly(); } catch { }
-                        if (isRoute) routes.Add(ComponentPath(cc));
-                    }
+                foreach (var cc in RouteComponents(asm)) routes.Add(ComponentPath(cc));
                 result["route_assemblies"] = routes;
 
                 Profiler.Phase("suppress_in_configurations");
@@ -2205,15 +2258,8 @@ namespace SolidworksExecution.Services
                 result["steps"] = steps;
 
                 var routes = new JArray();
-                if (asm.GetComponents(false) is object[] all)
-                    foreach (var c in all)
-                    {
-                        var cc = c as IComponent2;
-                        var sub = cc?.GetModelDoc2() as IAssemblyDoc;
-                        bool isRoute = false;
-                        try { isRoute = sub != null && sub.IsRouteAssembly(); } catch { }
-                        if (isRoute) routes.Add(new JObject { ["component"] = ComponentPath(cc), ["file"] = cc.GetPathName() });
-                    }
+                foreach (var cc in RouteComponents(asm))
+                    routes.Add(new JObject { ["component"] = ComponentPath(cc), ["file"] = cc.GetPathName() });
                 result["route_assemblies"] = routes;
 
                 var response = new ExecutionResponse

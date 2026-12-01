@@ -151,6 +151,11 @@ def _write(record: dict) -> None:
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 _file = PROFILE_DIR / f"profile_{stamp}_{os.getpid()}.jsonl"
                 _log(f"profiling to {_file}")
+            elif not _file.parent.is_dir():
+                # The folder was deleted while the adapter ran (profile files hold model
+                # names and get cleaned up): recreate it rather than stop profiling.
+                _file.parent.mkdir(parents=True, exist_ok=True)
+                _log(f"profiling to {_file} (folder recreated)")
             with _file.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
     except Exception as exc:  # noqa: BLE001 - profiling must never break a tool call

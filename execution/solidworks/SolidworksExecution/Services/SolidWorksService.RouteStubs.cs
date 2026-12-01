@@ -14,7 +14,10 @@ namespace SolidworksExecution.Services
     // (detached). Re-import the route (import_from_to replaces=...) to give it new stubs.
     public partial class SolidWorksService
     {
-        private static JObject RouteStubs(IAssemblyDoc asm, IComponent2 routeComp, JObject routeJson, double tolMm)
+        // sketchSegments: the route sketch already read in bulk by this call (through the route
+        // document; same sketch and coordinates as through the component), or null to read it here.
+        private static JObject RouteStubs(IAssemblyDoc asm, IComponent2 routeComp, JObject routeJson, double tolMm,
+                                          List<SketchSeg> sketchSegments = null)
         {
             var o = new JObject();
             var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -37,14 +40,21 @@ namespace SolidworksExecution.Services
                 { R = a.Take(9).ToArray(); T = new[] { a[9], a[10], a[11] }; }
             }
             catch { }
-            var sk = RouteSketchOf(routeComp);
-            var pts = SketchPointsOf(sk).Select(p => new[]
+            List<double[]> local;
+            if (sketchSegments != null)
+                local = SketchPointsOf(sketchSegments);
+            else
+            {
+                var sk = RouteSketchOf(routeComp);
+                if (sk == null) o["error"] = "route sketch not found";
+                local = SketchPointsOf(sk);
+            }
+            var pts = local.Select(p => new[]
             {
                 p[0] * R[0] + p[1] * R[3] + p[2] * R[6] + T[0],
                 p[0] * R[1] + p[1] * R[4] + p[2] * R[7] + T[1],
                 p[0] * R[2] + p[1] * R[5] + p[2] * R[8] + T[2],
             }).ToList();
-            if (sk == null) o["error"] = "route sketch not found";
 
             var stubs = new JArray();
             var detached = new JArray();
@@ -56,11 +66,12 @@ namespace SolidworksExecution.Services
                     var c = co as IComponent2;
                     if (c == null) continue;
                     string rf = null;
-                    try { rf = c.ComponentReference; } catch { }
+                    using (Profiler.Tally("ComponentReference")) try { rf = c.ComponentReference; } catch { }
                     if (string.IsNullOrEmpty(rf) || !refs.Contains(rf)) continue;
                     try { if (c.GetSuppression2() == 0) continue; } catch { continue; }
                     if (!(c.GetModelDoc2() is IPartDoc)) continue;
-                    var cj = ConnectorPointsWorld(c);
+                    JObject cj;
+                    using (Profiler.Tally("ConnectorPointsWorld")) cj = ConnectorPointsWorld(c);
                     if (!(cj?["connection_points"] is JArray cps)) continue;
                     foreach (var cpt in cps)
                     {

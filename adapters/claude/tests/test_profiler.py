@@ -75,6 +75,24 @@ def test_off_writes_nothing_and_sends_no_profile_flag(tmp_path, monkeypatch):
     assert seen["profile"] is False and not list(tmp_path.glob("*.jsonl"))
 
 
+def test_deleted_profile_folder_is_recreated(profiling, monkeypatch):
+    # Profile files hold model names and get deleted while the adapter runs: the next line
+    # recreates the folder and file instead of switching profiling off.
+    monkeypatch.setattr(
+        ec,
+        "_call_tool",
+        lambda *a: {"status": "COMPLETED", "stateVersion": 1},
+    )
+    ec.call_tool("verify_state", "op-1", 0, {})
+    first = profiler.profile_path()
+    assert first is not None and first.exists()
+    first.unlink()
+    profiling.rmdir()
+    ec.call_tool("verify_state", "op-2", 0, {})
+    assert profiler.ENABLED and profiler.profile_path() == first and first.exists()
+    assert len(_lines(profiling)) == 1
+
+
 def test_tool_call_line_carries_server_spans(profiling, monkeypatch):
     def fake(tool, op, sv, params, timeout, profile):
         assert profile is True

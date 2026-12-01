@@ -13,9 +13,10 @@ stays project-agnostic like the code (no design, workspace, company or user name
 
 ## Current State
 
-Branch `feature/sw-routing-addin`, HEAD `61fe758` (enumeration speed-ups); working tree: bulk
-route-sketch reads, connection-point cache, `check_rebuild` by documents, built into `bin/Debug`
-and run live. SOLIDWORKS 2026 SP5.2.
+Branch `feature/sw-routing-addin`, HEAD `2ae9ab2` (bulk route-sketch reads, connection-point
+cache, `check_rebuild` by documents); working tree: speed round 3 (one route read per call, one
+route-assembly listing helper, draw without display updates, profiler folder recreated), built
+into `bin/Debug` and run live. SOLIDWORKS 2026 SP5.2.
 
 Tools built and live-tested (details in TODO.md "Added" and in each tool's description in
 `tool-schemas.json`): routing import and drawing (`import_from_to`, `route_path`, `route_follow`,
@@ -48,14 +49,17 @@ Busy gate at 20 s; `create_3d_path` with inference, automatic relations and snap
 budgets and limits (`time_budget_s` 60, `max_paths` 24, `max_kink_deg` 15, concentric span 8 mm,
 counts-only results); refuse rather than guess; adapter-side `.xlsx` reading without openpyxl.
 
-### Speed work: second round in the working tree
+### Speed work: third round in the working tree
 
 Profiling mode (skill `references/build-and-test.md`, "Profiling a session") measured a 50-wire
-`route_follow(reimport, draw)` with its harness open alone, on a local copy: 582 s before, 298 s
-after this round (same moves, dry run, cut lengths cell by cell, coverings, kinks). `check_rebuild`
-of a 1,559-component top: 15.8 s -> 3.4 s, same JSON plus `listed_by`. What changed and what is
-left: TODO.md item 21; API facts behind it: `references/api-lessons-routing.md` ("Read route
-sketches in bulk"). Not exercised live: `check_rebuild`'s fallback walk (missing file, unloaded
+`route_follow(reimport, draw)` with its harness open alone, on a local copy: 582 s, 298 s after
+round 2, 131 s after round 3 (same moves, dry run, wire table byte-identical, coverings, kinks);
+about 90 % of what is left is SOLIDWORKS' own drawing and import. `routing_status(route)`
+5.6-6.9 -> 1.6-1.9 s (A/B against the previous exe, same session). `check_rebuild` of a
+1,559-component top: 15.8 s -> 3.4 s. What changed and what is left: TODO.md item 21; API facts
+behind it: `references/api-lessons-routing.md` ("Read route sketches in bulk"). Cross-process
+costs vary ~15x with what SOLIDWORKS is doing besides (a document being opened in the GUI):
+benchmark in a quiet session and A/B against the old exe. Not exercised live: `check_rebuild`'s fallback walk (missing file, unloaded
 for another reason than suppression) and `first_instance` on a document with problems in the
 document listing. One SOLIDWORKS behaviour seen: a wire whose two ends sit on the same connector
 came back `mismatched_from_pin` / `mismatched_to_pin` in two of three identical re-imports

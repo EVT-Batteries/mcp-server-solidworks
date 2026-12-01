@@ -264,18 +264,22 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
     (`component_status` of a 1,559-component assembly 58.8 -> 13.9 s); `check_rebuild` lists
     documents instead of components (top 32 / 15.8 -> 3.4 s, falls back to the walk on a missing
     file, a non-suppressed unloaded component or `verbose`); route sketches read in bulk
-    (`SketchRead.cs`) and connection points cached per part (document object + update stamp): a
-    50-wire `route_follow(reimport, draw)` with its harness open alone 582 -> 298 s. Left in that
-    run: `draw_polyline` 91 s (SOLIDWORKS), `import_from_to` 28 s, `routing_status` 3 x 21 s
-    (stub connectors 17 s, segments 11 s, wire bends 14 s), `route_covering` segments 21 s.
-    Next, largest expected gain first: (a) one component table per call or per (assembly,
-    `GetUpdateStamp()`): `FindComponentByName` calls `GetComponents(true)` once per name,
-    `routing_status` lists the route assemblies with `GetModelDoc2` on every component on every
-    call and `stub_check` reads `ComponentReference` of every component (5-8 s per call in a
-    1,559-component top), `import_from_to` lists them three times; (b) `routing_status(route=...)`
-    without the route-assembly list unless asked; (c) the route segment reads
-    (`er.GetSketchSegments(id)` per segment, `GetRouteProperty`) and `route_covering` segments:
-    one pass per call; (d) `ISldWorks.CommandInProgress = true` around a call (documented to speed
+    (`SketchRead.cs`) and connection points cached per part (document object + update stamp);
+    `ReadElectricalRoute` reads the route sketch once and each route segment's sketch segments
+    once per call, shared by the wire bends, the segment table (line lengths from the bulk read,
+    `GetLength` for arcs only) and the stub check (`RouteReadData`); one `RouteComponents`
+    helper for the four route-assembly listings, skipping `.sldprt` components by file name;
+    `route_path` draws with `DisplayWhenAdded` and `EnableGraphicsUpdate` off (one view redraw
+    after). A/B in a clean session, same documents: `routing_status(route)` of a 50-wire route
+    with its harness open alone 5.6-6.9 -> 1.6-1.9 s, from a 1,559-component top 5.7-7.8 ->
+    3.4-8.6 s (noise: `stub_connectors` 0.7-2.5 s on identical calls); the 50-wire
+    `route_follow(reimport, draw)` 582 -> 298 -> 165 -> 131 s, wire table byte-identical. Left
+    in that run (SOLIDWORKS' own work, ~90 %): `draw_polyline` 74 s for 491 points,
+    `ImportFromToList` + `PmOK` 21 s, `MergePoints` 8 s (one per polyline), `ExitRoute` 4 s.
+    Next: (a) `MergePoints` once per group of polylines that do not share ends instead of after
+    each one; (b) `FindComponentByName` lists `GetComponents(true)` once per name, `import_from_to`
+    lists components several times: one table per call; (c) `route_covering` segments (0.7 s
+    per call now); (d) `ISldWorks.CommandInProgress = true` around a call (documented to speed
     up out-of-process call sequences; reset in `finally`, check that prompts still show); (e) the
     grid probe re-reads and decodes its `grid_file` on every call (keep the decoded grid per
     path + modification time in the adapter); (f) whether `GetLines2` / `GetArcs2` header values

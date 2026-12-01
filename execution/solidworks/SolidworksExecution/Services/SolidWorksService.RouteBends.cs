@@ -85,19 +85,20 @@ namespace SolidworksExecution.Services
         // where two of its segments meet) with the kink there; the wires and nodes whose kink exceeds
         // maxKinkDeg. Must run while the route component is edited (IElectricalRoute readable).
         // map: route-sketch point -> assembly coordinates (for at_mm).
-        // routeSketch: the route's 3D sketch (null = every segment read on its own).
-        private static JObject WireBends(IElectricalRoute er, IEnumerable<IWire> wires, double maxKinkDeg, Func<double[], double[]> map,
-                                         ISketch routeSketch = null)
+        // index: the route's 3D sketch read in bulk (null = every segment read on its own).
+        // sketchSegmentsOf: IElectricalRoute.GetSketchSegments(id), memoised by the caller.
+        // segmentIdsOf: the route segment IDs of a wire (IWire.GetRouteSegmentIDs).
+        private static JObject WireBends(IEnumerable<IWire> wires, double maxKinkDeg, Func<double[], double[]> map,
+                                         Dictionary<object, SketchSeg> index, Func<int, object> sketchSegmentsOf,
+                                         Func<IWire, int[]> segmentIdsOf)
         {
             var chains = new Dictionary<int, RouteChain>();
-            Dictionary<object, SketchSeg> index = null;
-            try { if (routeSketch != null) index = SketchSegIndex(routeSketch); } catch { index = null; }
             RouteChain Chain(int id)
             {
                 if (!chains.TryGetValue(id, out var c))
                 {
                     object ss = null;
-                    try { ss = er.GetSketchSegments(id); } catch { }
+                    try { ss = sketchSegmentsOf(id); } catch { }
                     c = ChainOf(id, ss, index);
                     chains[id] = c;
                 }
@@ -110,7 +111,7 @@ namespace SolidworksExecution.Services
             foreach (var w in wires)
             {
                 string name = SafeStr(() => w.UserName);
-                var ids = SegmentIdsOf(w);
+                var ids = segmentIdsOf(w);
                 if (ids.Length == 0) continue;
                 var bends = new List<Tuple<double[], double, string>>();   // point, kink, kind
                 double minR = double.MaxValue;

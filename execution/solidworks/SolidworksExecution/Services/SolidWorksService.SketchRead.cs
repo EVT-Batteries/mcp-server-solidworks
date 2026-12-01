@@ -42,7 +42,9 @@ namespace SolidworksExecution.Services
         private static List<SketchSeg> ReadSketchSegments(ISketch sk)
         {
             var list = new List<SketchSeg>();
-            if (sk == null || !(sk.GetSketchSegments() is object[] segs)) return list;
+            object so;
+            using (Profiler.Tally("GetSketchSegments(sketch)")) so = sk?.GetSketchSegments();
+            if (!(so is object[] segs)) return list;
             using (Profiler.Span("sketch_read"))
             {
                 foreach (var o in segs)
@@ -126,10 +128,12 @@ namespace SolidworksExecution.Services
 
         // The sketch's segments by object, for lookups of the segments another API returns (route
         // segment IDs -> IElectricalRoute.GetSketchSegments: the same objects as GetSketchSegments).
-        private static Dictionary<object, SketchSeg> SketchSegIndex(ISketch sk)
+        private static Dictionary<object, SketchSeg> SketchSegIndex(ISketch sk) => SketchSegIndex(ReadSketchSegments(sk));
+
+        private static Dictionary<object, SketchSeg> SketchSegIndex(IEnumerable<SketchSeg> segs)
         {
             var d = new Dictionary<object, SketchSeg>(new RefComparer());
-            foreach (var s in ReadSketchSegments(sk))
+            foreach (var s in segs)
                 if (s.Obj != null) d[s.Obj] = s;
             return d;
         }

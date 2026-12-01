@@ -67,6 +67,16 @@ Where the time of a slow tool goes (phases and the mode itself: `architecture.md
 5. Switch the mode off again (remove the variable, restart the MCP) and delete the profile
    files: they hold component, route and configuration names of the model that was open.
 
+Compare builds as an A/B in one quiet session, never against numbers from another day: the same
+cross-process call costs ~15x more while SOLIDWORKS does other work (a large assembly being
+opened in its window took a 6 s call to 34-47 s), and identical calls still vary 2-3x per
+phase. Keep the previous exe (`git show HEAD:<bin/Debug path>` into a copy of a scratch build
+folder), stop the server, start that exe by hand, run the call two or three times, stop it, let
+the adapter start `bin/Debug` again, run the same calls, and compare the full results (sort lists
+whose order follows SOLIDWORKS' component order). Without the MCP, call the server with profiling
+from a Python process: `profiler.configure(True, <folder>)`, then
+`execution_client.call_tool(...)`.
+
 A benchmark that fits in ten minutes, on a local copy with one small route (a few wires): each
 call once with profiling on, then the summary. `open_document`; `component_status` of three
 named components, then of the whole assembly (`limit=5`); `routing_status(route)`;

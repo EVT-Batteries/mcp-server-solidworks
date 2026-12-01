@@ -37,7 +37,12 @@ Code: `Services/SolidWorksService.Routing.cs` (and `RouteBends.cs`, `RouteCoveri
   segment; a single segment reads one point per call with the old array getters
   (`ISketchLine.GetStartPoint()`). The segments that `IElectricalRoute.GetSketchSegments(id)`
   returns are the same objects as those of the sketch read through the route DOCUMENT
-  (`routeComp.GetModelDoc2()`), not through the component.
+  (`routeComp.GetModelDoc2()`), not through the component. Read the sketch and each route
+  segment's objects once per call and pass them on (`RouteReadData`, the memo in
+  `ReadElectricalRouteCore`): a second read costs the cross-process traffic again.
+- **Drawing a route sketch**: with `AddToDB` on, `ISketchManager.DisplayWhenAdded = false` and
+  `IModelView.EnableGraphicsUpdate = false` around the polylines (restored in `finally`, then
+  `GraphicsRedraw2`) cut `draw_polyline` 103 -> 74 s for 491 points, same geometry.
 - Resolve every component before reading or editing routes: large-assembly mode keeps 1000+
   components lightweight even with `OpenDoc7` LightWeight false, and a lightweight connector
   cannot be resolved by the wires' Component Reference (Edit Wires shows "'From' or 'To'
