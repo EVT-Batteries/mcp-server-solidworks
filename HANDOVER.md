@@ -176,6 +176,13 @@ Part and sketch tools:
   `compact` summaries for `measure_curves(include_geometry)` and `check_rebuild(recursive)`; adapter
   should warn about unknown parameters (stale adapter drops them silently) or compare its contract
   hash with the execution server's.
+- Seen in use 2026-12-02: `get_selection` in an **assembly** returns a picked face with `i: -1`
+  and its point in the part's own frame, but not the component it belongs to, so a user's pick
+  cannot name an instance. Add the owning component's instance path
+  (`SelectionMgr.GetSelectedObjectsComponent4`) and the world pick point
+  (`GetSelectionPoint2`). And `screenshot`: `focus` (needed for `isolate`) replaces `zoom_box`,
+  so a small region of a large assembly cannot be shown isolated and zoomed in one capture;
+  let `zoom_box` win when both are given.
 - 2D drawings (`route_drawing`): title block from custom properties, wire colours on flat legs,
   connector blocks, dimensions instead of notes, connector tables beside their connectors, formboard
   sheet split.
