@@ -13,11 +13,11 @@ stays project-agnostic like the code (no design, workspace, company or user name
 
 ## Current State
 
-Branch `feature/sw-routing-addin`, HEAD `2ae9ab2` (bulk route-sketch reads, connection-point
-cache, `check_rebuild` by documents); working tree: speed round 3 (one route read per call, one
-route-assembly listing helper, draw without display updates, profiler folder recreated) and
-round 4 (per-body neighbour boxes, `ignore_own_route`, `tool_call.py`), built
-into `bin/Debug` and run live. SOLIDWORKS 2026 SP5.2.
+Branch `feature/sw-routing-addin`, HEAD `35988eb`, working tree clean: speed rounds 3
+(`49a4a4f`: one route read per call, draw without display updates) and 4 (`5f6843f`:
+per-body neighbour boxes, `ignore_own_route`, `tool_call.py`), self-wrap coverings and the
+bundle check (`996989f`) are committed with the rebuilt `bin/Debug` (last exe in `ed1ed12`)
+and were loaded by the restart of 2026-12-02. SOLIDWORKS 2026 SP5.2.
 
 Tools built and live-tested (details in TODO.md "Added" and in each tool's description in
 `tool-schemas.json`): routing import and drawing (`import_from_to`, `route_path`, `route_follow`,
@@ -52,7 +52,7 @@ counts-only results); refuse rather than guess; adapter-side `.xlsx` reading wit
 Speed rounds 3-4 (2026-12-01): `ignore_own_route` on by default, per-body neighbour boxes, draw
 without display updates.
 
-### Speed work: rounds 3 and 4 in the working tree
+### Speed work: rounds 3 and 4 (committed)
 
 Profiling mode (skill `references/build-and-test.md`, "Profiling a session") measured a 50-wire
 `route_follow(reimport, draw)` with its harness open alone, on a local copy: 582 s, 298 s after
