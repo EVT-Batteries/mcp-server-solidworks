@@ -185,6 +185,12 @@ Part and sketch tools:
   let `zoom_box` win when both are given.
 - Seen in use 2026-12-02: no tool reads a part's **material** (the user had to give it):
   TODO.md 0d.
+- Seen in use 2026-12-02: **stale `component_status` boxes after a nested move**. Components
+  moved inside a sub-assembly (sub-assembly opened alone, saved, top reopened) kept their old
+  `box_mm` in the top (`box_cache: hit`) while `transform` was right: moving nested components
+  does not change the top's `GetUpdateStamp()` (answers the open question under "Clash checks
+  and planning"). Key the box cache on the update stamps of the sub-assemblies on the path too,
+  or invalidate it when any loaded sub-assembly was saved after the cache was built.
 - Seen in use 2026-12-02: **hidden components drop out of clash checks**. `occupancy_grid` left a
   hidden enclosure wall out without a word (the first grid looked open to the wall);
   `check_plan(probe='live')` and `find_corridor` hard-code `include_hidden=False`: TODO.md 0c.
