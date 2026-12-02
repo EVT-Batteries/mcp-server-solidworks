@@ -183,6 +183,13 @@ Part and sketch tools:
   (`GetSelectionPoint2`). And `screenshot`: `focus` (needed for `isolate`) replaces `zoom_box`,
   so a small region of a large assembly cannot be shown isolated and zoomed in one capture;
   let `zoom_box` win when both are given.
+- Seen in use 2026-12-02: no tool reads a part's **material** (the user had to give it):
+  TODO.md 0d.
+- Seen in use 2026-12-02: **hidden components drop out of clash checks**. `occupancy_grid` left a
+  hidden enclosure wall out without a word (the first grid looked open to the wall);
+  `check_plan(probe='live')` and `find_corridor` hard-code `include_hidden=False`: TODO.md 0c.
+  Until fixed, callers build grids with `include_hidden=True` and probe live with
+  `check_path_clearance(include_hidden=True)` instead of `check_plan(probe='live')`.
 - 2D drawings (`route_drawing`): title block from custom properties, wire colours on flat legs,
   connector blocks, dimensions instead of notes, connector tables beside their connectors, formboard
   sheet split.

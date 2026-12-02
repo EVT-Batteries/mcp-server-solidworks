@@ -192,6 +192,20 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
    `compare_parts(detail='features')`: list the feature-tree differences of two versions of a
    part (added / removed / suppressed features, changed dimensions by name, old -> new) instead
    of two full `analyze_model(features)` dumps compared by hand.
+0c. **Hidden components in clash checks** (Py + C#, safety). Users hide large parts (an
+   enclosure) for a better view, but a hidden part is still there. `occupancy_grid`,
+   `check_path_clearance` and `check_interference` skip hidden components unless
+   `include_hidden=True`, and say nothing about what they skipped. `check_plan(probe='live')` and
+   `find_corridor`'s own grid hard-code `include_hidden=False` (no parameter), so a plan can pass
+   both through a hidden wall. Fix: `include_hidden` on `check_plan` and `find_corridor` (passed
+   through), and every clash reader reports the hidden components it skipped in or near its region
+   (count and the largest few by box). Consider defaulting `include_hidden` to true for the
+   clash checks, keeping false for display-only readers.
+0d. **Read a part's material** (C#). No tool reads it: `analyze_model(mass_properties)` gives volume,
+   area and centre of gravity only, and only `set_part_material` (a write) touches the material.
+   Add the material name and database, density and mass to `mass_properties`
+   (`IPartDoc.GetMaterialPropertyName2`, `IMassProperty`), per configuration when they differ, so
+   a new part can copy a neighbour's material without asking the user.
 
 1. **Find faces by geometry in `add_mate`** (C#). Select a mate face by normal, a point on it and
    a tolerance instead of an index: no slow full face dump, no part / component index mismatch.
