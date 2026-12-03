@@ -108,6 +108,17 @@ are listed as unreviewed in `docs/DECISIONS.md` (2026-12-01).
 
 ### Open items (not already in TODO.md)
 
+Found 2026-12-02 (live use):
+
+- **`occupancy_grid` misses most of a large flat face**: a 5 mm sheet 1.5 m long (few, large
+  triangles) came out as 12 voxels in a 40 x 25 mm patch at 1 mm; only its narrow side faces
+  rasterize fully. Grid probes (`check_plan(probe='grid')`, `check_path_clearance(grid_file)`)
+  then pass through such sheets. Rasterize each triangle completely (e.g. subdivide to the voxel
+  size, or a triangle-box overlap test), then recheck a thin plate.
+- **`replace_component` reports `replaced_count: 0` and empty lists** although the instance was
+  replaced: the new instance takes a new name (`<new file>-<n>`) and the read-back looks for the
+  old one. Report by the old instance's transform or component id.
+
 Routing and lengths:
 
 - `route_path(target_length / vary)`: solve one free parameter (service-loop radius, node station) for
