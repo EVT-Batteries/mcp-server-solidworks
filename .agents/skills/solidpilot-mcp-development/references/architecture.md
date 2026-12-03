@@ -102,7 +102,12 @@ The MCP SDK (v2) shows the model only the text of a `ToolError`; any other excep
 `ExecutionLayerError` / `CadOperationError` are `ToolError`s. New tools on `@mcp.tool(...)` get
 the wrapper on their own; add a long-running tool to `LONG_TOOLS`. A FAILED response's
 `cadState.features` (the per-item reasons) is appended to the error text, cut to
-`FAILED_DETAILS_MAX`.
+`FAILED_DETAILS_MAX`. The wrapper appends `adapter_stale=true: <files> changed` when the
+contract or an adapter `.py` changed since start (`adapter_stamp.py`), and the final TIMEOUT
+error appends `open_dialogs=...` (`sw_activity.open_dialogs_note()`, never hiding the timeout).
+Calls that write a file read `/health` first and are refused (`READ_ONLY_PATHS_MISMATCH` /
+`_UNVERIFIED`) when the exe lacks one of the adapter's `SOLIDPILOT_READONLY_PATHS` fragments;
+every request also carries the adapter's fragments (`readOnlyPaths`) and the C# guard uses both.
 
 ## Adapter-side tools and parameters
 
@@ -125,6 +130,12 @@ the wrapper on their own; add a long-running tool to `LONG_TOOLS`. A FAILED resp
 - `route_follow` returns per-step `timings_s` to isolate slow draws vs imports / status.
 
 ## Caches in the execution server
+
+- The component box cache is keyed on the top's `GetUpdateStamp()` and also records the
+  sub-assemblies above the cached components (open-document update stamp + file write time per
+  file): moving nested components does not bump the top's stamp, so a change there rebuilds the
+  boxes (`box_cache` 'built (sub-assembly changed: ...)'). The voxel rasteriser is COM-free
+  (`Services/VoxelRaster.cs`): test it with `csc` in a scratch console, no SOLIDWORKS needed.
 
 - Static COM / geometry caches (`_faceCache`, `_boxCache`, `_tessCache`) persist in
   `SolidworksExecution.exe` even when `SLDWORKS.EXE` restarts. `SyncCachesToSwPid` clears all

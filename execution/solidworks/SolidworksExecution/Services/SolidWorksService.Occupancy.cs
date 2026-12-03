@@ -132,12 +132,73 @@ namespace SolidworksExecution.Services
         // ---------------------------------------------------------------- component box cache
 
         // Component world boxes of an assembly by instance path, kept while the assembly's update
-        // stamp is unchanged (GetBox is one cheap call, but 1,500 of them plus the walk add up).
+        // stamp is unchanged (GetBox is one cheap call, but 1,500 of them plus the walk add up)
+        // AND the sub-assemblies above the cached components are unchanged: moving components
+        // inside a sub-assembly (opened alone, saved, top reopened) leaves the top's stamp as it
+        // was. Each sub-assembly file is checked once per call (update stamp of its open document
+        // + file write time), not per component.
         private sealed class BoxCacheEntry
         {
             public int Stamp;
-            public Dictionary<string, double[]> Boxes;
+            public BoxTable Boxes;
             public DateTime LastUsed;
+        }
+
+        // The box table handed to the readers. It also records, as boxes are read, the instance
+        // paths of the sub-assemblies above them and the stamps of their files at that time.
+        private sealed class BoxTable : Dictionary<string, double[]>
+        {
+            public BoxTable() : base(StringComparer.OrdinalIgnoreCase) { }
+            public ISldWorks Sw;
+            public readonly HashSet<string> SubPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, long[]> SubFiles =
+                new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase);   // file -> {update stamp, write time}
+        }
+
+        // {update stamp of the open document (-1 = not open), file write time (-1 = none)}.
+        private static long[] SubAssemblyStamp(ISldWorks sw, string file)
+        {
+            long stamp = -1;
+            try { if (sw?.GetOpenDocumentByName(file) is IModelDoc2 d) stamp = d.GetUpdateStamp(); } catch { }
+            return new[] { stamp, FileStamp(file) };
+        }
+
+        // On a box read for `path` (nested: "Sub-1/Part-1"): record each sub-assembly above it
+        // not seen yet (one GetParent per new sub-assembly instance, one stamp read per new file).
+        private static void RecordBoxParents(BoxTable t, IComponent2 c, string path)
+        {
+            int cut = path.LastIndexOf('/');
+            if (cut <= 0) return;
+            string parentPath = path.Substring(0, cut);
+            if (t.SubPaths.Contains(parentPath)) return;
+            IComponent2 p = null;
+            try { p = c.GetParent(); } catch { }
+            int guard = 0;
+            while (parentPath.Length > 0 && t.SubPaths.Add(parentPath) && guard++ < 30)
+            {
+                if (p == null) break;
+                string file = SafeComponentPath(p);
+                if (!string.IsNullOrEmpty(file) && !t.SubFiles.ContainsKey(file))
+                    t.SubFiles[file] = SubAssemblyStamp(t.Sw, file);
+                cut = parentPath.LastIndexOf('/');
+                if (cut <= 0) break;
+                parentPath = parentPath.Substring(0, cut);
+                try { p = p.GetParent(); } catch { p = null; }
+            }
+        }
+
+        // The first sub-assembly file whose stamps differ from the recorded ones, or null.
+        private static string ChangedSubAssembly(BoxTable t)
+        {
+            using (Profiler.Span("box_cache_subassembly_check"))
+            {
+                foreach (var kv in t.SubFiles)
+                {
+                    var now = SubAssemblyStamp(t.Sw, kv.Key);
+                    if (now[0] != kv.Value[0] || now[1] != kv.Value[1]) return kv.Key;
+                }
+            }
+            return null;
         }
 
         private const int BoxCacheAssemblies = 8;
@@ -153,8 +214,9 @@ namespace SolidworksExecution.Services
         }
 
         // The box table of the active assembly (status "hit" when its stamp is unchanged, else
-        // "built": a fresh, empty table filled as boxes are read).
-        private static Dictionary<string, double[]> AssemblyBoxCache(IModelDoc2 doc, out string status)
+        // "built": a fresh, empty table filled as boxes are read; "built (sub-assembly changed:
+        // <file>)" when only a sub-assembly above cached components changed).
+        private Dictionary<string, double[]> AssemblyBoxCache(IModelDoc2 doc, out string status)
         {
             string cfg = "";
             try { cfg = (doc.GetActiveConfiguration() as IConfiguration)?.Name ?? ""; } catch { }
@@ -162,14 +224,20 @@ namespace SolidworksExecution.Services
             int stamp = -1;
             try { stamp = doc.GetUpdateStamp(); } catch { }
             BoxCacheEntry e;
+            status = "built";
             if (stamp != -1 && _boxCache.TryGetValue(key, out e) && e.Stamp == stamp)
             {
-                e.LastUsed = DateTime.UtcNow;
-                status = "hit";
-                return e.Boxes;
+                e.Boxes.Sw = _solidWorks;
+                string changed = ChangedSubAssembly(e.Boxes);
+                if (changed == null)
+                {
+                    e.LastUsed = DateTime.UtcNow;
+                    status = "hit";
+                    return e.Boxes;
+                }
+                status = "built (sub-assembly changed: " + Path.GetFileName(changed) + ")";
             }
-            status = "built";
-            var boxes = new Dictionary<string, double[]>(StringComparer.OrdinalIgnoreCase);
+            var boxes = new BoxTable { Sw = _solidWorks };
             if (stamp == -1) return boxes;
             if (_boxCache.Count >= BoxCacheAssemblies && !_boxCache.ContainsKey(key))
             {
@@ -185,7 +253,11 @@ namespace SolidworksExecution.Services
             double[] b;
             if (cache != null && path != null && cache.TryGetValue(path, out b)) return b;
             b = ComponentBox(c);
-            if (cache != null && path != null) cache[path] = b;
+            if (cache != null && path != null)
+            {
+                cache[path] = b;
+                if (cache is BoxTable t) RecordBoxParents(t, c, path);
+            }
             return b;
         }
 
@@ -406,160 +478,7 @@ namespace SolidworksExecution.Services
             return loc;
         }
 
-        // ---------------------------------------------------------------- voxel grid
-
-        private sealed class VoxelGrid
-        {
-            public double Ox, Oy, Oz, R;
-            public int Nx, Ny, Nz;
-            public int[] Owner;     // last component id that marked the voxel, 0 = free
-            public long Triangles;  // triangles that reached the grid
-
-            // Marks the voxels the component's triangles overlap; returns how many distinct voxels
-            // this component marked. m: component -> frame affine.
-            public int Mark(float[] t, double[] m, int id)
-            {
-                int count = 0;
-                var u = new double[3][];
-                for (int q = 0; q < 3; q++) u[q] = new double[3];
-                double inv = 1.0 / R;
-                for (int i = 0; i + 8 < t.Length; i += 9)
-                {
-                    for (int q = 0; q < 3; q++)
-                    {
-                        double x = t[i + 3 * q], y = t[i + 3 * q + 1], z = t[i + 3 * q + 2];
-                        u[q][0] = (x * m[0] + y * m[3] + z * m[6] + m[9] - Ox) * inv;
-                        u[q][1] = (x * m[1] + y * m[4] + z * m[7] + m[10] - Oy) * inv;
-                        u[q][2] = (x * m[2] + y * m[5] + z * m[8] + m[11] - Oz) * inv;
-                    }
-                    count += Triangle(u[0], u[1], u[2], id);
-                }
-                return count;
-            }
-
-            private int N(int axis) { return axis == 0 ? Nx : axis == 1 ? Ny : Nz; }
-
-            private int Set(int ix, int iy, int iz, int id)
-            {
-                int idx = ix + Nx * (iy + Ny * iz);
-                if (Owner[idx] == id) return 0;
-                Owner[idx] = id;
-                return 1;
-            }
-
-            // One triangle in grid units (voxel (i,j,k) = the unit cube [i,i+1]x[j,j+1]x[k,k+1]).
-            private int Triangle(double[] a, double[] b, double[] c, int id)
-            {
-                var lo = new int[3];
-                var hi = new int[3];
-                for (int ax = 0; ax < 3; ax++)
-                {
-                    double mn = Math.Min(a[ax], Math.Min(b[ax], c[ax]));
-                    double mx = Math.Max(a[ax], Math.Max(b[ax], c[ax]));
-                    if (mx < 0 || mn > N(ax)) return 0;
-                    lo[ax] = Math.Max(0, (int)Math.Floor(mn));
-                    hi[ax] = Math.Min(N(ax) - 1, (int)Math.Floor(mx));
-                    if (lo[ax] > hi[ax]) return 0;
-                }
-                Triangles++;
-                double e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2];
-                double e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
-                var n = new[] { e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x };
-                double nlen = Math.Sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-                int count = 0;
-                if (nlen < 1e-12)
-                {
-                    // Degenerate (a sliver or a point): sample its edges.
-                    count += Segment(a, b, id);
-                    count += Segment(b, c, id);
-                    count += Segment(c, a, id);
-                    return count;
-                }
-                int d = 0;
-                if (Math.Abs(n[1]) > Math.Abs(n[d])) d = 1;
-                if (Math.Abs(n[2]) > Math.Abs(n[d])) d = 2;
-                int p = (d + 1) % 3, q = (d + 2) % 3;
-                double nd = n[d], np = n[p], nq = n[q];
-                double w = n[0] * a[0] + n[1] * a[1] + n[2] * a[2];
-                var cell = new int[3];
-                for (int ip = lo[p]; ip <= hi[p]; ip++)
-                    for (int iq = lo[q]; iq <= hi[q]; iq++)
-                    {
-                        // The plane's extent along d over this column.
-                        double t00 = (w - np * ip - nq * iq) / nd;
-                        double t10 = (w - np * (ip + 1) - nq * iq) / nd;
-                        double t01 = (w - np * ip - nq * (iq + 1)) / nd;
-                        double t11 = (w - np * (ip + 1) - nq * (iq + 1)) / nd;
-                        double tmin = Math.Min(Math.Min(t00, t10), Math.Min(t01, t11));
-                        double tmax = Math.Max(Math.Max(t00, t10), Math.Max(t01, t11));
-                        int k0 = Math.Max(lo[d], (int)Math.Floor(tmin));
-                        int k1 = Math.Min(hi[d], (int)Math.Floor(tmax));
-                        for (int k = k0; k <= k1; k++)
-                        {
-                            cell[d] = k; cell[p] = ip; cell[q] = iq;
-                            if (TriBoxOverlap(cell[0] + 0.5, cell[1] + 0.5, cell[2] + 0.5, 0.5 + 1e-6, a, b, c))
-                                count += Set(cell[0], cell[1], cell[2], id);
-                        }
-                    }
-                return count;
-            }
-
-            private int Segment(double[] a, double[] b, int id)
-            {
-                double len = Math.Sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
-                int steps = Math.Max(1, (int)Math.Ceiling(len / 0.25));
-                int count = 0;
-                for (int s = 0; s <= steps; s++)
-                {
-                    double f = (double)s / steps;
-                    int ix = (int)Math.Floor(a[0] + f * (b[0] - a[0]));
-                    int iy = (int)Math.Floor(a[1] + f * (b[1] - a[1]));
-                    int iz = (int)Math.Floor(a[2] + f * (b[2] - a[2]));
-                    if (ix < 0 || iy < 0 || iz < 0 || ix >= Nx || iy >= Ny || iz >= Nz) continue;
-                    count += Set(ix, iy, iz, id);
-                }
-                return count;
-            }
-
-            // Separating-axis triangle / axis-aligned cube test (Akenine-Moller): the 3 box axes,
-            // the triangle normal and the 9 edge x axis cross products.
-            private static bool TriBoxOverlap(double cx, double cy, double cz, double h, double[] A, double[] B, double[] C)
-            {
-                double ax = A[0] - cx, ay = A[1] - cy, az = A[2] - cz;
-                double bx = B[0] - cx, by = B[1] - cy, bz = B[2] - cz;
-                double qx = C[0] - cx, qy = C[1] - cy, qz = C[2] - cz;
-                if (Math.Min(ax, Math.Min(bx, qx)) > h || Math.Max(ax, Math.Max(bx, qx)) < -h) return false;
-                if (Math.Min(ay, Math.Min(by, qy)) > h || Math.Max(ay, Math.Max(by, qy)) < -h) return false;
-                if (Math.Min(az, Math.Min(bz, qz)) > h || Math.Max(az, Math.Max(bz, qz)) < -h) return false;
-                double[] ex = { bx - ax, qx - bx, ax - qx };
-                double[] ey = { by - ay, qy - by, ay - qy };
-                double[] ez = { bz - az, qz - bz, az - qz };
-                for (int e = 0; e < 3; e++)
-                {
-                    // axis = X x edge = (0, -ez, ey)
-                    if (!AxisOverlap(0, -ez[e], ey[e], h, ax, ay, az, bx, by, bz, qx, qy, qz)) return false;
-                    // axis = Y x edge = (ez, 0, -ex)
-                    if (!AxisOverlap(ez[e], 0, -ex[e], h, ax, ay, az, bx, by, bz, qx, qy, qz)) return false;
-                    // axis = Z x edge = (-ey, ex, 0)
-                    if (!AxisOverlap(-ey[e], ex[e], 0, h, ax, ay, az, bx, by, bz, qx, qy, qz)) return false;
-                }
-                double nx = ey[0] * ez[1] - ez[0] * ey[1];
-                double ny = ez[0] * ex[1] - ex[0] * ez[1];
-                double nz = ex[0] * ey[1] - ey[0] * ex[1];
-                return AxisOverlap(nx, ny, nz, h, ax, ay, az, bx, by, bz, qx, qy, qz);
-            }
-
-            private static bool AxisOverlap(double x, double y, double z, double h,
-                double ax, double ay, double az, double bx, double by, double bz, double qx, double qy, double qz)
-            {
-                if (x == 0 && y == 0 && z == 0) return true;
-                double p0 = x * ax + y * ay + z * az;
-                double p1 = x * bx + y * by + z * bz;
-                double p2 = x * qx + y * qy + z * qz;
-                double r = h * (Math.Abs(x) + Math.Abs(y) + Math.Abs(z));
-                return !(Math.Min(p0, Math.Min(p1, p2)) > r || Math.Max(p0, Math.Max(p1, p2)) < -r);
-            }
-        }
+        // ---------------------------------------------------------------- voxel grid (VoxelGrid: VoxelRaster.cs)
 
         // Voxels whose centre lies within `radius` voxels of an occupied voxel's centre (exact
         // squared Euclidean distance transform, Felzenszwalb-Huttenlocher, one pass per axis).
@@ -658,7 +577,7 @@ namespace SolidworksExecution.Services
         // paths are built on the way down (ComponentPath walks the parents: one COM object each).
         private void CollectOccupancyLeaves(IAssemblyDoc asm, IComponent2 c, string parentPath, double[] worldBox,
             double margin, List<string> ignore, bool includeHidden, Dictionary<string, double[]> boxCache,
-            List<OccLeaf> leaves, List<string> skippedLight, ref int scanned, int depth)
+            List<OccLeaf> leaves, List<string> skippedLight, ref int scanned, int depth, HiddenSkips hidden = null)
         {
             if (c == null || depth > 30) return;
             int state = SafeSuppression(c);
@@ -666,7 +585,16 @@ namespace SolidworksExecution.Services
             string name = LastSegment(c.Name2 ?? "?");
             string path = parentPath.Length > 0 ? parentPath + "/" + name : name;
             if (IsIgnored(path, ignore)) return;
-            if (!includeHidden && SafeVisible(c) == 0) return;
+            if (!includeHidden && SafeVisible(c) == 0)
+            {
+                // Left out on request, but named when it is in or near the region.
+                if (hidden != null)
+                {
+                    var hb = CachedComponentBox(boxCache, c, path);
+                    if (hb == null || BoxesWithin(hb, worldBox, margin)) hidden.Add(path, hb);
+                }
+                return;
+            }
             scanned++;
             var box = CachedComponentBox(boxCache, c, path);
             bool light = IsLightweightState(state);
@@ -689,7 +617,7 @@ namespace SolidworksExecution.Services
             {
                 foreach (var k in kids)
                     CollectOccupancyLeaves(asm, k as IComponent2, path, worldBox, margin, ignore, includeHidden,
-                        boxCache, leaves, skippedLight, ref scanned, depth + 1);
+                        boxCache, leaves, skippedLight, ref scanned, depth + 1, hidden);
                 return;
             }
             if (isAssembly || box == null) return;
@@ -720,7 +648,7 @@ namespace SolidworksExecution.Services
                 double res = p?.Value<double?>("resolution") ?? 0.002;
                 string frameName = (p?.Value<string>("frame_component") ?? "").Trim();
                 var ignore = ParseNameList(p?["ignore"]);
-                bool includeHidden = p?.Value<bool?>("include_hidden") ?? false;
+                bool includeHidden = p?.Value<bool?>("include_hidden") ?? true;
                 double dilate = p?.Value<double?>("dilate") ?? 0;
                 double budget = p?.Value<double?>("time_budget_s") ?? 300;
                 var deadline = budget > 0 ? DateTime.UtcNow.AddSeconds(budget) : DateTime.MaxValue;
@@ -759,10 +687,11 @@ namespace SolidworksExecution.Services
                 var skippedLight = new List<string>();
                 int scanned = 0;
                 double margin = dilate + res;
+                var hidden = new HiddenSkips();
                 if (asm.GetComponents(true) is object[] tops)
                     foreach (var o in tops)
                         CollectOccupancyLeaves(asm, o as IComponent2, "", worldBox, margin, ignore, includeHidden,
-                            boxCache, leaves, skippedLight, ref scanned, 0);
+                            boxCache, leaves, skippedLight, ref scanned, 0, hidden);
                 double walkS = clock.Elapsed.TotalSeconds;
 
                 // 2. Their triangles, voxelized in the frame.
@@ -774,6 +703,8 @@ namespace SolidworksExecution.Services
                 };
                 var st = new OccupancyStats();
                 var perComp = new List<KeyValuePair<string, int>>();
+                var perCompTris = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                var empty = new List<JObject>();
                 var noTess = new JArray();
                 var notProcessed = new List<string>();
                 long trianglesRead = 0;
@@ -799,8 +730,22 @@ namespace SolidworksExecution.Services
                     if (xf == null) { if (noTess.Count < 50) noTess.Add(new JObject { ["component"] = leaf.Path, ["reason"] = "no transform" }); continue; }
                     trianglesRead += tris.Length / 9;
                     int n;
+                    long tri0 = grid.Triangles;
                     using (Profiler.Tally("voxelize")) n = grid.Mark(tris, ComposeToFrame(xf, frameXf), ++id);
-                    if (n > 0) perComp.Add(new KeyValuePair<string, int>(leaf.Path, n));
+                    if (n > 0)
+                    {
+                        perComp.Add(new KeyValuePair<string, int>(leaf.Path, n));
+                        perCompTris[leaf.Path] = grid.Triangles - tri0;
+                    }
+                    else if (empty.Count < 20)
+                        // Its box touches the region but no triangle reached the grid: a gap there
+                        // shows free (tessellation in another frame, or geometry outside the box).
+                        empty.Add(new JObject
+                        {
+                            ["component"] = leaf.Path,
+                            ["triangles_read"] = tris.Length / 9,
+                            ["box_mm"] = new JArray(leaf.Box.Take(6).Select(v => Math.Round(v * 1000, 1))),
+                        });
                 }
 
                 // 3. Dilation, run-length encoding.
@@ -821,7 +766,11 @@ namespace SolidworksExecution.Services
 
                 var comps = new JArray();
                 foreach (var kv in perComp.OrderByDescending(kv => kv.Value).Take(200))
-                    comps.Add(new JObject { ["component"] = kv.Key, ["voxels"] = kv.Value });
+                {
+                    long nt;
+                    perCompTris.TryGetValue(kv.Key, out nt);
+                    comps.Add(new JObject { ["component"] = kv.Key, ["voxels"] = kv.Value, ["triangles"] = nt });
+                }
 
                 Profiler.Phase(null);
                 var result = new JObject
@@ -853,6 +802,11 @@ namespace SolidworksExecution.Services
                 if (frameXf != null) result["frame_transform"] = new JArray(frameXf.Take(12).Select(v => Math.Round(v, 9)));
                 if (ignore.Count > 0) result["ignore"] = new JArray(ignore.ToArray());
                 if (noTess.Count > 0) result["no_tessellation"] = noTess;
+                if (empty.Count > 0) result["components_without_voxels"] = new JArray(empty.ToArray());
+                if (grid.Misses > 0) result["rasterizer_misses"] = grid.Misses;
+                result["include_hidden"] = includeHidden;
+                var hj = hidden.ToJson();
+                if (hj != null) result["hidden_skipped"] = hj;
                 if (st.BoxMismatch.Count > 0) result["box_mismatch"] = st.BoxMismatch;
                 if (notProcessed.Count > 0)
                 {

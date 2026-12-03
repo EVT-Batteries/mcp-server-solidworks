@@ -1,6 +1,6 @@
 # Handover: SolidPilot fork (harness-routing tools)
 
-Live snapshot of 2026-12-01 (the text before the 2026-11-30 rewrite: `git show ac4f3d8:HANDOVER.md`; the
+Live snapshot of 2026-12-03 (the text before the 2026-11-30 rewrite: `git show ac4f3d8:HANDOVER.md`; the
 session-by-session history before the first compaction: `git show a209439:HANDOVER.md`). This file
 stays project-agnostic like the code (no design, workspace, company or user names).
 
@@ -13,11 +13,17 @@ stays project-agnostic like the code (no design, workspace, company or user name
 
 ## Current State
 
-Branch `feature/sw-routing-addin`, HEAD `35988eb`, working tree clean: speed rounds 3
-(`49a4a4f`: one route read per call, draw without display updates) and 4 (`5f6843f`:
-per-body neighbour boxes, `ignore_own_route`, `tool_call.py`), self-wrap coverings and the
-bundle check (`996989f`) are committed with the rebuilt `bin/Debug` (last exe in `ed1ed12`)
-and were loaded by the restart of 2026-12-02. SOLIDWORKS 2026 SP5.2.
+Branch `feature/sw-routing-addin`, HEAD `d62ff14` plus the uncommitted 2026-12-03 batch, with
+`bin/Debug` rebuilt from it (old exe kept in `%TEMP%/sp_old_20261203`; the new exe is running):
+read-only path union guard and six newly guarded file writers, `adapter_stale`, dialogs in
+TIMEOUT errors; hidden components in clash checks (default on, `hidden_skipped`), the COM-free
+voxel rasteriser with triangle diagnostics, grid-probe cache; `replace_component` read-back,
+box cache aware of sub-assembly changes, `component_status(out_path)`, part material,
+`compare_parts(detail='features')`; `get_selection` component + world point, `screenshot`
+`zoomed_on`, `compact` on `check_rebuild` / `measure_curves`; `create_3d_path` sketch exit on
+failure, `service_loop` / `dry_run`; branch nodes partway along a path; new adapter tool
+`plan_from_route` (88 tools). Details: TODO.md "Added". The MCP adapter must be restarted to
+see the new parameters and tool. SOLIDWORKS 2026 SP5.2.
 
 Tools built and live-tested (details in TODO.md "Added" and in each tool's description in
 `tool-schemas.json`): routing import and drawing (`import_from_to`, `route_path`, `route_follow`,
@@ -32,9 +38,11 @@ infrastructure (busy gate `SOLIDWORKS_BUSY` after 20 s, timeout recovery by oper
 `GET /api/tool/result/{operationId}`, stale-instance attach `AttachPreferred` / `attachedPid`,
 face cache keyed on `GetUpdateStamp()`).
 
-Offline checks last run (2026-12-01): 175 pytest passing (contract sync, plan validation and
-fillet geometry, corridor smoke test, profiler and summary); the C# sources compile with `csc` at
-C# 7.3 into a scratch folder (no MSBuild run, `bin/` and `obj/` untouched).
+Offline checks last run (2026-12-03): 257 pytest passing; `build.ps1` compile check and
+`-Install` passed. Live (2026-12-03, new unsaved part, closed without saving): the new exe's
+`/health` reports its read-only fragment and build time; `create_3d_path` with a circle
+`service_loop` (1 m straight, target 1.05 m, step 8 mm, min radius 5 mm) drew 1.050000 m and
+`sweep_circular` (4 mm) swept it.
 `route_follow` with `reimport` + `draw` as one call runs live through `start_job` (4.5 to 19 min
 per configuration on a 40-wire harness with four configurations, each run writing its
 `status_path` file). A 50-wire refresh with `max_follow_move` 0.0005 ran three times on a local
@@ -50,7 +58,11 @@ Busy gate at 20 s; `create_3d_path` with inference, automatic relations and snap
 budgets and limits (`time_budget_s` 60, `max_paths` 24, `max_kink_deg` 15, concentric span 8 mm,
 counts-only results); refuse rather than guess; adapter-side `.xlsx` reading without openpyxl.
 Speed rounds 3-4 (2026-12-01): `ignore_own_route` on by default, per-body neighbour boxes, draw
-without display updates.
+without display updates. Batch of 2026-12-03: `include_hidden` default true on the five clash
+tools; read-only fragment union and refusal on mismatch (`analyze_drawing` of a DWG in a
+read-only location now refused); nested deletes stay refused; service-loop geometry
+(`max_size_m`, station = first corner, leg used from station - 2R to + 3R); `plan_from_route`
+as a new tool.
 
 ### Speed work: rounds 3 and 4 (committed)
 
@@ -106,33 +118,55 @@ are listed as unreviewed in `docs/DECISIONS.md` (2026-12-01).
       old route file not rewritten (deleted, not modified). If a prompt does show, answered lists the click. Watch
       with sw_activity meanwhile. Do NOT save the top. Then: a route still in edit mode is not made read-only and the result warns.
 
+Batch of 2026-12-03 (restart the MCP first; scratch documents or the local copy only):
+
+- **`occupancy_grid` flat-face gap, find the cause**: the rasteriser is proven complete offline
+  (a 1.5 m sheet of two triangles per face fills its whole slab), so the faces are lost before
+  it. `occupancy_grid(region=<patch over the plate>, resolution=0.001)`: read the plate's
+  `components[]` entry (`voxels`, `triangles`), `components_without_voxels`,
+  `skipped_lightweight`, `hidden_skipped`, `tessellation_sources`, `box_mismatch`.
+- Read-only guard: `ensure_ready` shows `read_only_paths=ok`, `adapter_stale=false`; an exe
+  started by hand without the variable -> `save_document` refused `READ_ONLY_PATHS_MISMATCH`;
+  `close_document(save=True)` / `export_document` on a released path -> `SAVE_REFUSED`, document
+  still open; a docstring edited on disk -> the next failing call says `adapter_stale=true`; a
+  modal dialog during a short TIMEOUT -> the error lists it.
+- Hidden parts: `check_interference(components=[<part beside a hidden one>], include_hidden=False)`
+  names it in `hidden_skipped`, the default finds the hit; same for `check_path_clearance`
+  through a hidden part and `occupancy_grid(include_hidden=False)`.
+- `replace_component(component='Plug-1', file_path=<other part, forward slashes>,
+  all_instances=False)` on a scratch assembly with two instances: count 1, `was`, `matched_by`
+  (tells whether `GetID` survives a replace), `still_old_file` the other instance.
+- Box cache: `component_status(boxes=True)`, move a part inside the sub-assembly opened alone,
+  save it, reopen the top: `box_cache` 'built (sub-assembly changed: ...)', new `box_mm`, then
+  'hit'.
+- `analyze_model('mass_properties')` on parts with a material, none, and two configurations with
+  different materials (`mass_kg` ~ volume x density); `component_status(out_path=...)`;
+  `compare_parts(detail='features')` on two copies with a changed dimension and a suppressed
+  feature.
+- `get_selection` with the user picking a face / edge on a nested part, a second instance, a
+  lightweight component and a tree component; `screenshot(focus, isolate=True, zoom_box)` ->
+  `zoomed_on: zoom_box`; `insert_component(config=<non-active>)` -> `applied_configuration`;
+  `delete_components(nested, dry_run=True)` message; `check_rebuild(compact=True)` and
+  `measure_curves(include_geometry=True, compact=True)` on a routed assembly.
+- `create_3d_path(service_loop={... "style":"u","step":0.03,"min_radius_m":0.01})`; a forced
+  failure after the sketch opened leaves no active sketch.
+- `plan_from_route(route=<route>, fan_out=<fan_out used>)` on a drawn route (route sketch found,
+  stubs within 0.05 mm, joins back), then `check_plan(plan=<plan_out>, probe='none')` clean;
+  `plan_from_route(lengths=True)` on two `create_3d_path` sketches vs `measure_curves`;
+  `check_plan` with a T-branch on a straight leg (C# `JunctionKinks`).
+
 ### Open items (not already in TODO.md)
-
-Found 2026-12-02 (live use):
-
-- **`occupancy_grid` misses most of a large flat face**: a 5 mm sheet 1.5 m long (few, large
-  triangles) came out as 12 voxels in a 40 x 25 mm patch at 1 mm; only its narrow side faces
-  rasterize fully. Grid probes (`check_plan(probe='grid')`, `check_path_clearance(grid_file)`)
-  then pass through such sheets. Rasterize each triangle completely (e.g. subdivide to the voxel
-  size, or a triangle-box overlap test), then recheck a thin plate.
-- **`replace_component` reports `replaced_count: 0` and empty lists** although the instance was
-  replaced: the new instance takes a new name (`<new file>-<n>`) and the read-back looks for the
-  old one. Report by the old instance's transform or component id.
 
 Routing and lengths:
 
 - `route_path(target_length / vary)`: solve one free parameter (service-loop radius, node station) for
-  a target wire length. The equal-length service loop itself is TODO.md item 9.
-- `routing_status` wires: `Routing.cs` sets a wire's `segments` only when `GetRouteSegmentIDs`
-  returns an array (the try / catch swallows the rest), so a wire with no path has no key, and
-  `assembly_math.wires_without_path` returns None (nothing concluded) when every wire is detached.
-  Always emit `segments: []` (C# one-liner, needs a rebuild).
+  a target wire length (`create_3d_path(service_loop)` does it for a plain sketch; TODO.md item 9).
 - Predicted wire lengths in a dry run (route segments a wire runs through plus both stubs); today the
   caller sums `dry_run` geometry with `routing_status` segments.
 - `routing_status(route, as_branches=True)` and `route_path(bundles=[...])`: read a network as
   branches (stub-end start, corners, radii, wires) and draw a whole network in one call. Segments for
-  routes whose wires were not routed in the session (compute from the route sketch); one route per
-  branch from `measure_curves(as_route=True)` on branched sketches.
+  routes whose wires were not routed in the session (compute from the route sketch);
+  `plan_from_route` already reads a branched route sketch back into a plan.
 - `route_path(wire_paths=...)`: SOLIDWORKS refused `SetRoutePathForWire` (code 2) for four wires left
   `mismatched_to_component` by `RouteWires` on one 12-way connector; root cause not found (from-to
   list, connector part, component library checked). Next: renumber pins in a test list or import
@@ -161,9 +195,7 @@ Clash checks and planning:
   Measure per body pair.
 - `check_path_clearance` leaves the assembly marked modified and the temporary part file locked until
   a later call deletes it.
-- `plan_probe_sizes` creates graph nodes only at path endpoints (not mid-path branch starts);
-  `find_corridor` uses one `bend_radius` per search; check whether moving nested components always
-  bumps the top assembly's `GetUpdateStamp()`.
+- `find_corridor` uses one `bend_radius` per search.
 - `check_interference` / `check_path_clearance` / read-only route readers: report `marked_modified`
   or leave no modified flag; `save_document` still rewrote rebuild-only references on a large
   assembly (check `swSaveAsOptions_SaveReferenced`).
@@ -179,34 +211,10 @@ Part and sketch tools:
   holes needed a pywin32 script bound through the `SolidWorks_PID_<pid>` ROT entry.
 - `component_status(configurations="all" | [names])` read-only; `screenshot_files` batch (open, shoot,
   close without saving, never closing documents open before).
-- `analyze_model` mode that reads surface bodies (box per face, planes); `insert_component(config=...)`
-  does not apply the configuration (use `set_component_state(referenced_configuration=...)` and read
-  back); `make_routing_clip` for clip assemblies; `check_rebuild` could read the What's Wrong text from
-  the dialog; `delete_components` for nested components; failed `create_3d_path` can leave the 3D
-  sketch in edit mode (`SKETCH_ACTIVE`): exit the sketch on every error path or add `exit_sketch`;
-  `compact` summaries for `measure_curves(include_geometry)` and `check_rebuild(recursive)`; adapter
-  should warn about unknown parameters (stale adapter drops them silently) or compare its contract
-  hash with the execution server's.
-- Seen in use 2026-12-02: `get_selection` in an **assembly** returns a picked face with `i: -1`
-  and its point in the part's own frame, but not the component it belongs to, so a user's pick
-  cannot name an instance. Add the owning component's instance path
-  (`SelectionMgr.GetSelectedObjectsComponent4`) and the world pick point
-  (`GetSelectionPoint2`). And `screenshot`: `focus` (needed for `isolate`) replaces `zoom_box`,
-  so a small region of a large assembly cannot be shown isolated and zoomed in one capture;
-  let `zoom_box` win when both are given.
-- Seen in use 2026-12-02: no tool reads a part's **material** (the user had to give it):
-  TODO.md 0d.
-- Seen in use 2026-12-02: **stale `component_status` boxes after a nested move**. Components
-  moved inside a sub-assembly (sub-assembly opened alone, saved, top reopened) kept their old
-  `box_mm` in the top (`box_cache: hit`) while `transform` was right: moving nested components
-  does not change the top's `GetUpdateStamp()` (answers the open question under "Clash checks
-  and planning"). Key the box cache on the update stamps of the sub-assemblies on the path too,
-  or invalidate it when any loaded sub-assembly was saved after the cache was built.
-- Seen in use 2026-12-02: **hidden components drop out of clash checks**. `occupancy_grid` left a
-  hidden enclosure wall out without a word (the first grid looked open to the wall);
-  `check_plan(probe='live')` and `find_corridor` hard-code `include_hidden=False`: TODO.md 0c.
-  Until fixed, callers build grids with `include_hidden=True` and probe live with
-  `check_path_clearance(include_hidden=True)` instead of `check_plan(probe='live')`.
+- `analyze_model` mode that reads surface bodies (box per face, planes); `make_routing_clip` for
+  clip assemblies; `check_rebuild` could read the What's Wrong text from the dialog; sketch exit
+  on exceptions in `ConnectorPins.cs` / `PathClearance.cs` (TODO.md 0e); unknown parameters on a
+  successful call (TODO.md 0f).
 - 2D drawings (`route_drawing`): title block from custom properties, wire colours on flat legs,
   connector blocks, dimensions instead of notes, connector tables beside their connectors, formboard
   sheet split.
@@ -214,9 +222,10 @@ Part and sketch tools:
 ## Next Steps
 
 1. Read this file, then `TODO.md` "Next improvements" (ranked) and the skill for build and test steps.
-2. Rebuild the execution server per the skill; commit the rebuilt `bin/Debug` files with the source.
-3. Pick from "Open items": the most used by the workspace skills is the equal-length service loop
-   (TODO.md item 9) / target-length solve, then `as_branches` + `bundles`, then `edit_sketch_entities`.
+2. Restart the MCP, then run the 2026-12-03 live checks under "Still to run live" (scratch or
+   local copy only), first the `occupancy_grid` flat-face cause.
+3. Pick from "Open items": the service loop per path in `route_path` plans (TODO.md item 9),
+   then `as_branches` + `bundles`, then `edit_sketch_entities`.
 4. Run the offline pytest suite (contract sync) before handing over; `git grep` the fork for project,
    company and user names before every commit.
 

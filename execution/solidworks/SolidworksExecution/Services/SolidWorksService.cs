@@ -618,6 +618,11 @@ namespace SolidworksExecution.Services
                     string docTitle = modelDoc.GetTitle();
                     if (save)
                     {
+                        string closePath = modelDoc.GetPathName();
+                        string closeBlock = string.IsNullOrEmpty(closePath) ? null : SaveBlockReason(closePath, null);
+                        if (closeBlock != null)
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SAVE_REFUSED",
+                                closeBlock + ": not saved and not closed (close_document(save=False) closes it without saving).");
                         int saveErrors = 0, saveWarnings = 0;
                         modelDoc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref saveErrors, ref saveWarnings);
                     }
@@ -701,6 +706,9 @@ namespace SolidworksExecution.Services
                     if (string.IsNullOrEmpty(filePath) || !filePath.EndsWith(".sldprt", StringComparison.OrdinalIgnoreCase))
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "INVALID_PARAMETER", "assembly_as_part needs file_path ending in .sldprt.");
+                    string blockPart = SaveBlockReason(filePath, null);
+                    if (blockPart != null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SAVE_REFUSED", blockPart);
                     string dir0 = System.IO.Path.GetDirectoryName(filePath);
                     if (!string.IsNullOrEmpty(dir0) && !System.IO.Directory.Exists(dir0))
                         System.IO.Directory.CreateDirectory(dir0);
@@ -1000,6 +1008,9 @@ namespace SolidworksExecution.Services
                 // .igs (not .iges → SaveAs error 256). Correct it so an explicit .iges path still works.
                 if (format == "IGES" && !filePath.ToLowerInvariant().EndsWith(".igs"))
                     filePath = System.IO.Path.ChangeExtension(filePath, "igs");
+                string blockExport = SaveBlockReason(filePath, null);
+                if (blockExport != null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SAVE_REFUSED", blockExport);
 
                 // Ensure output directory exists
                 string dir = System.IO.Path.GetDirectoryName(filePath);
@@ -1105,6 +1116,9 @@ namespace SolidworksExecution.Services
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
 
                 bool isDrawing = modelDoc is IDrawingDoc;
+                string blockBatch = SaveBlockReason(filePathBase, null);
+                if (blockBatch != null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SAVE_REFUSED", blockBatch);
 
                 string dir = System.IO.Path.GetDirectoryName(filePathBase);
                 if (!string.IsNullOrEmpty(dir) && !System.IO.Directory.Exists(dir))

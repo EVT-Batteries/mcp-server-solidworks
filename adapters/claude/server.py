@@ -22,12 +22,17 @@ from mcp.shared.exceptions import MCPError
 from config import LONG_HTTP_TIMEOUT
 from execution_client import call_tool, get_state, ensure_ready as _ensure_ready, ExecutionLayerError
 from execution_client import get_activity as _get_activity
+import execution_client as _ec
+import adapter_stamp as _adapter_stamp
 from response_mapper import CadOperationError, map_response
 import assembly_math as am
 import bundle_lengths as _bundle_lengths
 import corridor as _corridor
+import feature_diff as _feature_diff
 import grid_probe as _grid_probe
 import profiler as _prof
+import route_plan as _route_plan
+import service_loop as _service_loop
 import sw_activity as _swa
 import wire_lengths as _wl
 # NOTE: pycompiler is reached via `from ir_execution_port import run_feature_graph` imported
@@ -80,6 +85,9 @@ mcp = MCPServer(
 _register_tool = mcp.tool
 # Every registered tool by name (start_job runs them in the background).
 _TOOL_FUNCS: dict = {}
+# The contract and adapter modules as loaded (adapter_stamp.py): a failing call and ensure_ready
+# report adapter_stale=true when they changed on disk since, i.e. this adapter runs old tools.
+_STAMP = _adapter_stamp.Stamp(_adapter_stamp.default_paths())
 
 
 def _tool_with_errors(*dargs, **dkwargs):
@@ -92,13 +100,18 @@ def _tool_with_errors(*dargs, **dkwargs):
             with _prof.tool_call(fn.__name__, fn, args, kwargs):
                 try:
                     return fn(*args, **kwargs)
-                except (ToolError, MCPError):
+                except ToolError as exc:
+                    stale = _STAMP.note()
+                    if not stale:
+                        raise
+                    raise ToolError(f"{exc}{stale}") from exc
+                except MCPError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - the point is to pass every error on
                     text = str(exc) or repr(exc)
                     if not isinstance(exc, RuntimeError):
                         text = f"{type(exc).__name__}: {text}"
-                    raise ToolError(text) from exc
+                    raise ToolError(text + _STAMP.note()) from exc
 
         _TOOL_FUNCS[fn.__name__] = wrapper
         return register(wrapper)
@@ -284,7 +297,12 @@ def ensure_ready() -> str:
     whenever a tool fails with a connection / COM-attach error. Reports attached_pid (the
     SolidWorks process the tools drive) and a WARNING when several SolidWorks processes run:
     tools drive the instance the user started last (registered in the ROT as
-    SolidWorks_PID_<pid>), never a stale one that only holds the COM class registration."""
+    SolidWorks_PID_<pid>), never a stale one that only holds the COM class registration.
+    Also reports read_only_paths: ok when the execution server holds this adapter's
+    SOLIDPILOT_READONLY_PATHS fragments, else a WARNING (save-type tools are then refused until
+    the server is restarted from this adapter; it is never restarted automatically), and
+    adapter_stale=true when the tool contract or adapter code changed on disk since this adapter
+    started (restart the MCP server to load them)."""
     global _state_version, _attached_pid
     body = _ensure_ready()
     if body.get("attachedPid"):
@@ -307,6 +325,8 @@ def ensure_ready() -> str:
         f"state_version={body.get('stateVersion')}"
         + (f" | WARNING {body['instanceWarning']}" if body.get('instanceWarning') else "")
         + (f" | {body['attachNote']}" if body.get('attachNote') else "")
+        + _ec.server_notes(body)
+        + (_STAMP.note() or " | adapter_stale=false")
     )
 
 
@@ -835,6 +855,7 @@ def check_rebuild(
     resolve_lightweight: bool = False,
     force: bool = False,
     verbose: bool = False,
+    compact: bool = False,
 ) -> str:
     """SolidWorks' "What's Wrong" list for the active document (does NOT change state_version;
     never saves). rebuild=True rebuilds what is out of date first (EditRebuild3), so the list is
@@ -853,11 +874,68 @@ def check_rebuild(
     resolve_lightweight=True resolves every lightweight component first (slow on a large assembly;
     reported as lightweight_resolved). `clean` is true when nothing is wrong and every component
     was checked. Run it after every structural change (deleted features, moved or replaced
-    components) and before saving an assembly."""
-    return _call("check_rebuild", {"rebuild": rebuild, "recursive": recursive,
-                                   "include_warnings": include_warnings,
-                                   "resolve_lightweight": resolve_lightweight,
-                                   "force": force, "verbose": verbose})
+    components) and before saving an assembly.
+    compact=True (a recursive check of a large assembly): one line per problem
+    ("<severity>: <feature> [<type>] code <n>", a mate's components after '->', '(gone)' for a lost
+    reference, sub-feature problems as a count), at most 20 per document (items_more), each code's
+    meaning and count once under `codes`, route hints once under `hints`, and
+    components_not_loaded_list as up to 10 "path (reason)" lines with its count."""
+    params = {"rebuild": rebuild, "recursive": recursive, "include_warnings": include_warnings,
+              "resolve_lightweight": resolve_lightweight, "force": force, "verbose": verbose}
+    if not compact:
+        return _call("check_rebuild", params)
+    raw, pl = _call_json("check_rebuild", params)
+    _compact_rebuild(pl)
+    return _text_with(raw, pl)
+
+
+def _compact_rebuild(pl: dict, per_document: int = 20) -> None:
+    """check_rebuild(compact=True), in place: one line per problem, code meanings and hints once."""
+    codes: dict[str, dict] = {}
+    hints: set[str] = set()
+    docs = []
+    for d in pl.get("problems") or []:
+        if not isinstance(d, dict):
+            continue
+        lines = []
+        n_err = n_warn = 0
+        for it in d.get("items") or []:
+            code = str(it.get("code"))
+            entry = codes.setdefault(code, {"meaning": it.get("meaning"), "count": 0})
+            entry["count"] += 1
+            if it.get("severity") == "warning":
+                n_warn += 1
+            else:
+                n_err += 1
+            line = f"{it.get('severity')}: {it.get('feature')} [{it.get('type')}] code {code}"
+            mates = it.get("mate_components")
+            if isinstance(mates, list) and mates:
+                line += " -> " + ", ".join(str(c) if c else "(gone)" for c in mates)
+            subs = it.get("sub_features")
+            if isinstance(subs, list) and subs:
+                line += f" ({len(subs)} sub-feature problem{'s' if len(subs) != 1 else ''})"
+            if it.get("hint"):
+                hints.add(str(it["hint"]))
+            lines.append(line)
+        out = {"document": d.get("document")}
+        if d.get("first_instance"):
+            out["first_instance"] = d["first_instance"]
+        out.update({"errors": n_err, "warnings": n_warn, "items": lines[:per_document]})
+        if len(lines) > per_document:
+            out["items_more"] = len(lines) - per_document
+        docs.append(out)
+    pl["problems"] = docs
+    if codes:
+        pl["codes"] = codes
+    if hints:
+        pl["hints"] = sorted(hints)
+    missing = pl.pop("components_not_loaded_list", None)
+    if isinstance(missing, list):
+        pl["components_not_loaded_list_count"] = len(missing)
+        shown = [f"{m.get('path') or m.get('component') or '?'} ({m.get('reason')})"
+                 for m in missing if isinstance(m, dict) and (m.get("path") or m.get("component"))]
+        if shown:
+            pl["components_not_loaded_list"] = shown[:10]
 
 
 # ---------------------------------------------------------------------------
@@ -869,7 +947,7 @@ def check_interference(
     clearance: Annotated[float, Field(ge=0)] = 0.0,
     treat_coincidence_as_interference: bool = False,
     treat_subassemblies_as_components: bool = False,
-    include_hidden: bool = False,
+    include_hidden: bool = True,
     resolve_lightweight: bool = False,
     limit: Annotated[int, Field(ge=1)] = 100,
     compact: bool = False,
@@ -888,7 +966,10 @@ def check_interference(
     component (minimum distance, SolidWorks Measure), e.g. 0.005 for 5 mm.
     treat_coincidence_as_interference: touching faces count (default: they don't, so a plug
     seated on its header is not an interference). treat_subassemblies_as_components: a
-    sub-assembly counts as one body. include_hidden: also check hidden components.
+    sub-assembly counts as one body. include_hidden (default True: a hidden part is still
+    there): False leaves hidden components out and names those near the named components (whole
+    assembly: every hidden one) in hidden_skipped {count, largest [{component, box_mm,
+    size_mm}], components}.
     Lightweight components are resolved when named or near a named component (reported as
     resolved_from_lightweight); for a whole-assembly check pass resolve_lightweight=True.
     Returns interference_count, interferences (largest first: components, volume_mm3,
@@ -931,6 +1012,21 @@ def check_interference(
     return _text_with(raw, pl)
 
 
+def _component_status_to_file(payload: dict, out_path: str) -> dict:
+    """Write a component_status payload to out_path (JSON); return its summary: every key but
+    components, plus component_count, components_preview (first 20 paths) and out_path."""
+    path = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, separators=(",", ":"))
+    comps = payload.get("components") or []
+    summary = {k: v for k, v in payload.items() if k != "components"}
+    summary["component_count"] = len(comps)
+    summary["components_preview"] = [c.get("component") for c in comps[:20] if isinstance(c, dict)]
+    summary["out_path"] = path
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # Tool: component_status
 # ---------------------------------------------------------------------------
@@ -948,6 +1044,7 @@ def component_status(
     region: str = "",
     region_frame_component: str = "",
     leaves_only: bool = False,
+    out_path: str = "",
 ) -> str:
     """Read-only status of the active assembly's components (does NOT change state_version).
     components: JSON list of component names or instance paths ("Sub-1/Part-1", nested ones
@@ -980,9 +1077,13 @@ def component_status(
     instead of minutes. With region, box_mm is always returned, counts_by_state covers the kept
     components, and the result has region {region, frame, world_box, leaves_only, outside};
     leaves_only=True drops components that have children (sub-assemblies). Component boxes are
-    cached per assembly while its update stamp is unchanged (boxes=True or region): box_cache
-    'hit' or 'built'. Boxes are approximate (SOLIDWORKS GetBox) and an L-shaped bracket fills
-    little of its box: use occupancy_grid for the real free space."""
+    cached per assembly while its update stamp and those of the sub-assemblies above them are
+    unchanged (boxes=True or region): box_cache 'hit', 'built' or 'built (sub-assembly changed:
+    <file>)'. Boxes are approximate (SOLIDWORKS GetBox) and an L-shaped bracket fills
+    little of its box: use occupancy_grid for the real free space.
+    out_path: write the full result JSON (after `fields`) to this file and return a summary:
+    every key but components, plus component_count and the first 20 instance paths
+    (components_preview). Use it for large listings (before / after diffs around a part swap)."""
     params = {
         "components": components, "match": match, "state": state, "recursive": recursive,
         "limit": limit, "include_mates": include_mates, "boxes": boxes,
@@ -994,12 +1095,15 @@ def component_status(
         if leaves_only:
             params["leaves_only"] = True
     keep =[f.strip() for f in fields.replace(";", ",").split(",") if f.strip()]
-    if not keep:
+    if not keep and not out_path.strip():
         return _call("component_status", params)
     raw, pl = _call_json("component_status", params)
-    pl["components"] = [{k: v for k, v in c.items() if k == "component" or k in keep}
-                        for c in pl.get("components") or []]
-    pl["fields"] = keep
+    if keep:
+        pl["components"] = [{k: v for k, v in c.items() if k == "component" or k in keep}
+                            for c in pl.get("components") or []]
+        pl["fields"] = keep
+    if out_path.strip():
+        pl = _component_status_to_file(pl, out_path.strip())
     return _text_with(raw, pl)
 
 
@@ -1012,7 +1116,7 @@ def occupancy_grid(
     resolution: Annotated[float, Field(gt=0)] = 0.002,
     frame_component: str = "",
     ignore: str = "[]",
-    include_hidden: bool = False,
+    include_hidden: bool = True,
     dilate: Annotated[float, Field(ge=0)] = 0.0,
     time_budget_s: Annotated[float, Field(ge=0)] = 300.0,
     out_path: str = "",
@@ -1025,8 +1129,9 @@ def occupancy_grid(
     instance path such as 'Sub-1'; the output is in that frame too), else in the top assembly's.
     resolution: voxel edge (m); more than 8,000,000 voxels fails with GRID_TOO_LARGE.
     ignore: JSON list of instance-path fragments to leave out (e.g. '["Sub-1/"]' for the
-    sub-assembly being planned). Hidden components are left out unless include_hidden; suppressed
-    ones always. dilate (m): also mark every voxel whose centre lies within this distance of an
+    sub-assembly being planned). Hidden components count (include_hidden default True: a hidden
+    part is still there); include_hidden=False leaves them out and names those in or near the
+    region in hidden_skipped. Suppressed ones are always left out. dilate (m): also mark every voxel whose centre lies within this distance of an
     occupied voxel's centre (Euclidean). Leaf parts whose box misses the region are skipped;
     solid AND surface bodies count. A closed solid gives a shell of occupied voxels (flood-fill
     from a free start point). time_budget_s: components left when it runs out are listed in
@@ -1034,9 +1139,11 @@ def occupancy_grid(
     Result: {frame ('world' or frame_component), origin [x0,y0,z0] (the region's min corner),
     resolution, dims [nx,ny,nz], occupied_rle [[start, count], ...] sorted runs over the linear
     index i = ix + nx*(iy + ny*iz) (voxel ix spans origin_x + [ix, ix+1]*resolution),
-    occupied_count, components [{component, voxels}] (most voxels first, at most 200),
+    occupied_count, components [{component, voxels, triangles}] (most voxels first, at most 200),
     skipped_lightweight (no box or could not be resolved: their space shows free), triangles,
-    elapsed_s}, plus occupied_before_dilate, no_tessellation, tessellation_sources, box_cache.
+    elapsed_s}, plus occupied_before_dilate, no_tessellation, tessellation_sources, box_cache,
+    components_without_voxels (box touches the region, no triangle reached the grid: their space
+    shows free), hidden_skipped.
     out_path: write that full JSON to this file and return it without occupied_rle (the run list
     can be large): use it when a script reads the grid."""
     params = {
@@ -1098,7 +1205,9 @@ def delete_components(components: str, dry_run: bool = False) -> str:
     """Delete component instances from the ACTIVE assembly (changes the model unless dry_run;
     does NOT save; files on disk are never deleted). components: JSON list of names or instance
     paths of components the active assembly holds DIRECTLY ('Part-1'); a nested one is refused
-    (NESTED_COMPONENT): open its sub-assembly and delete it there. If any name is not found,
+    (NESTED_COMPONENT, nothing deleted): the error names its parent sub-assembly's instance path
+    and file and the instance's path below it: open_document that file, delete it there (work on
+    local copies only: that file changes), then check_rebuild the top. If any name is not found,
     nothing is deleted. Unlike suppression (set_component_state), a deleted component is gone
     from EVERY configuration, and SOLIDWORKS deletes its mates with it. Suppressed components can
     be deleted. dry_run=True only lists them (file, suppression, mate count). Returns deleted,
@@ -1419,7 +1528,9 @@ def replace_component(
     Mates are re-attached by SOLIDWORKS only where the new file has matching geometry: replacing a
     surface-only model by a re-imported solid one breaks every mate on it (found 2026-11-12: 57
     broken mates). To make such a model solid, use insert_part on the model itself instead.
-    Returns replaced instances (with their largest transform change, which should be 0),
+    Returns replaced instances {component (the new name, '<new file>-<n>'), was (the old
+    instance name), matched_by (component_id / name / transform), transform_change (largest
+    change, which should be 0), file (only when SOLIDWORKS resolved another path)},
     still_old_file (instances not replaced) and moved_count."""
     return _call("replace_component", {
         "component": component, "file_path": file_path, "all_instances": all_instances,
@@ -2197,7 +2308,11 @@ def analyze_model(
     axis: str = "",
 ) -> str:
     """Analyze the active SolidWorks part document (read-only, does NOT change state).
-    analysis_type='mass_properties': returns volume, surface_area, center of gravity (cx, cy, cz) in document units.
+    analysis_type='mass_properties': returns volume, surface_area, center of gravity (cx, cy, cz) in document units,
+        mass; on a part also material and material_database (active configuration; empty material =
+        none assigned), configuration, density_kg_m3 and mass_kg (SI), mass_overridden, and
+        materials_by_configuration (JSON {configuration: {material, database}}) when configurations
+        use different materials (density / mass stay those of the active configuration).
     analysis_type='geometry': returns bodies, faces, edges, vertices counts of all solid bodies,
     surface_bodies (count; surface bodies are invisible to faces / edges / interference) and
     box_m (part bounding box incl. surfaces, [xmin,ymin,zmin,xmax,ymax,zmax]: compare frames).
@@ -2274,6 +2389,7 @@ def measure_curves(
     include_geometry: bool = False,
     resolve_lightweight: bool = False,
     as_route: bool = False,
+    compact: bool = False,
 ) -> str:
     """Measure curve LENGTHS in the active part or assembly (read-only, does NOT change state).
     Reports every SWEEP (path sketch or edges, path length, profile sketch and, for a single-circle
@@ -2302,13 +2418,68 @@ def measure_curves(
         arc's two tangents meet, and junctions of lines meeting without an arc) and
         route_bend_radii (one per corner, 0 = sharp), in the same coordinates as include_geometry:
         exactly the points / bend_radii create_3d_path takes, so a route can be read, edited and
-        redrawn. route_warning when the sketch has splines or is not one connected chain."""
-    return _call("measure_curves", {"name": name, "include_2d": include_2d,
-                                    "resolve_lightweight": resolve_lightweight,
-                                    "include_construction": include_construction,
-                                    "per_segment": per_segment,
-                                    "include_geometry": include_geometry,
-                                    "as_route": as_route})
+        redrawn. route_warning when the sketch has splines or is not one connected chain.
+    compact=True: each per_segment list (per_segment / include_geometry) becomes a summary:
+        per_segment_count (construction_count), and with geometry box_m [min x, y, z, max x, y, z],
+        open_ends (segment end points not shared with another segment: the 2 ends of one
+        chain; more for branches or gaps) and min_arc_radius_m. route_points stay."""
+    params = {"name": name, "include_2d": include_2d, "resolve_lightweight": resolve_lightweight,
+              "include_construction": include_construction, "per_segment": per_segment,
+              "include_geometry": include_geometry, "as_route": as_route}
+    if not compact:
+        return _call("measure_curves", params)
+    raw, pl = _call_json("measure_curves", params)
+    _compact_curves(pl)
+    return _text_with(raw, pl)
+
+
+def _compact_curves(node) -> None:
+    """measure_curves(compact=True), in place: every per_segment list becomes a short summary."""
+    if isinstance(node, list):
+        for v in node:
+            _compact_curves(v)
+        return
+    if not isinstance(node, dict):
+        return
+    segs = node.pop("per_segment", None)
+    if isinstance(segs, list):
+        node["per_segment_count"] = len(segs)
+        constr = sum(1 for s in segs if isinstance(s, dict) and s.get("construction"))
+        if constr:
+            node["construction_count"] = constr
+        pts: list[list[float]] = []
+        ends: dict[tuple, list] = {}
+        radii: list[float] = []
+        for s in segs:
+            if not isinstance(s, dict):
+                continue
+            for key in ("start", "end", "center"):
+                if _is_xyz(s.get(key)):
+                    pts.append(s[key])
+            pts.extend(p for p in s.get("points") or [] if _is_xyz(p))
+            if isinstance(s.get("radius"), (int, float)) and not s.get("construction"):
+                radii.append(float(s["radius"]))
+            if s.get("construction"):
+                continue
+            for key in ("start", "end"):
+                p = s.get(key)
+                if _is_xyz(p):
+                    k = tuple(round(float(c), 6) for c in p[:3])
+                    ends.setdefault(k, [0, p])[0] += 1
+        if pts:
+            node["box_m"] = ([round(min(float(p[i]) for p in pts), 6) for i in range(3)]
+                             + [round(max(float(p[i]) for p in pts), 6) for i in range(3)])
+            node["open_ends"] = [v[1] for v in ends.values() if v[0] % 2 == 1]
+        if radii:
+            node["min_arc_radius_m"] = round(min(radii), 6)
+    for v in node.values():
+        if isinstance(v, (dict, list)):
+            _compact_curves(v)
+
+
+def _is_xyz(p) -> bool:
+    return (isinstance(p, list) and len(p) >= 3
+            and all(isinstance(c, (int, float)) for c in p[:3]))
 
 
 # ---------------------------------------------------------------------------
@@ -2321,6 +2492,8 @@ def create_3d_path(
     kind: Literal["polyline", "spline"] = "polyline",
     sketch_name: str = "",
     bend_radii: str = "[]",
+    service_loop: str = "",
+    dry_run: bool = False,
 ) -> str:
     """Create or REDRAW a 3D sketch path in the active PART from XYZ points (cable, wire bundle,
     tube or rod routes). Bumps state_version.
@@ -2337,11 +2510,88 @@ def create_3d_path(
         their dimensions and relations, are deleted and the new route drawn in the same feature,
         so a sweep built on it follows after the rebuild) — use this to update a route when the
         parts it connects move. A name that does not exist yet names the new sketch.
+    service_loop: optional JSON object STRING: lengthen the polyline to a target length with a
+        loop on one leg, solved before drawing (one draw), e.g. '{"after_point": 1, "station_m":
+        0.3, "turn_toward": "+z", "step": 0.008, "target_length_m": 1.25, "min_radius_m": 0.02}'.
+        after_point: the leg points[k] -> points[k+1] that gets the loop; station_m: from
+        points[k] to the loop's first corner; turn_toward: [x,y,z] or '+x'..'-z', the side the
+        loop goes to (its part across the leg); target_length_m: the whole path's length;
+        min_radius_m: smallest loop bend (default bend_radius); max_size_m: optional largest
+        extent across the leg. style 'circle' (default): a near-circular loop (square of side
+        2R, corners 0.95 R) that comes back over its own incoming leg `step` higher (step >= the
+        bundle diameter; along leg x turn direction), occupying the leg from station - 2R to
+        station + 3R; style 'u': a U detour of depth D, arms max(2 min_radius_m, step) apart.
+        Fails before drawing when the extra length is too small for a loop whose bends keep
+        min_radius_m or too large for the leg / max_size_m, or when a loop leg comes closer than
+        step to a non-adjacent leg. The result adds service_loop {target, planned and drawn
+        length, size, points, bend_radii}. Polyline only.
+    dry_run: draw nothing; return the (looped) points, bend_radii and length the draw would
+        give, as one route_path `paths` entry ({points, bend_radii}).
     Points are entered exactly (no snapping, no automatic relations). Returns the sketch name,
     its length and each segment's geometry; sweep it with sweep_circular."""
+    if service_loop.strip() or dry_run:
+        return _create_3d_path_planned(points, bend_radius, kind, sketch_name, bend_radii,
+                                       service_loop, dry_run)
     return _call("create_3d_path", {"points": points, "bend_radius": bend_radius,
                                     "kind": kind, "sketch_name": sketch_name,
                                     "bend_radii": bend_radii})
+
+
+def _create_3d_path_planned(points: str, bend_radius: float, kind: str, sketch_name: str,
+                            bend_radii: str, service_loop: str, dry_run: bool) -> str:
+    """create_3d_path with a service loop and / or as a dry run (service_loop.py)."""
+    try:
+        pts = json.loads(points)
+        radii_in = json.loads(bend_radii) if bend_radii.strip() else []
+        spec = json.loads(service_loop) if service_loop.strip() else None
+    except ValueError as exc:
+        raise ToolError(f"create_3d_path: points, bend_radii or service_loop: {exc}") from exc
+    if (not isinstance(pts, list) or len(pts) < 2
+            or not all(isinstance(p, list) and len(p) == 3 for p in pts)):
+        raise ToolError("create_3d_path: points must be a JSON array of >= 2 [x,y,z]")
+    if kind != "polyline":
+        raise ToolError("create_3d_path: service_loop and dry_run need kind='polyline'")
+    try:
+        radii = _service_loop.corner_radii(len(pts), bend_radius, radii_in)
+        if spec is None:
+            plan = {"points": [[float(v) for v in p] for p in pts], "bend_radii": radii,
+                    "length_m": _service_loop.drawn_length(pts, radii)}
+        else:
+            plan = _service_loop.plan_service_loop(pts, radii, spec, default_min_radius=bend_radius)
+    except _service_loop.ServiceLoopError as exc:
+        raise ToolError(f"create_3d_path: service_loop: {exc}") from exc
+
+    def r9(v):
+        return round(v, 9)
+
+    out_pts = [[r9(v) for v in p] for p in plan["points"]]
+    out_radii = [r9(v) for v in plan["bend_radii"]]
+    summary = {k: v for k, v in plan.items() if k not in ("points", "bend_radii")}
+    for key in ("length_m", "base_length_m", "extra_m", "min_leg_distance_m"):
+        if isinstance(summary.get(key), float):
+            summary[key] = r9(summary[key])
+    if isinstance(summary.get("size"), dict):
+        summary["size"] = {k: r9(v) for k, v in summary["size"].items()}
+    if dry_run:
+        payload = dict(summary, dry_run=True, points=out_pts, bend_radii=out_radii,
+                       path={"points": out_pts, "bend_radii": out_radii})
+        return "COMPLETED | create_3d_path | " + json.dumps(payload, separators=(",", ":"))
+
+    raw, payload = _call_json("create_3d_path", {
+        "points": json.dumps(plan["points"]), "bend_radius": 0.0, "kind": kind,
+        "sketch_name": sketch_name, "bend_radii": json.dumps(plan["bend_radii"])})
+    drawn = payload.get("length_m")
+    loop = dict(summary, points=out_pts, bend_radii=out_radii, planned_length_m=summary["length_m"],
+                drawn_length_m=drawn)
+    loop.pop("length_m", None)
+    if isinstance(drawn, (int, float)):
+        loop["difference_m"] = round(float(drawn) - plan["target_length_m"], 9)
+        if abs(loop["difference_m"]) > 2e-6:
+            payload.setdefault("warnings", []).append(
+                f"service loop: drawn length {drawn} m differs from the target "
+                f"{plan['target_length_m']} m by {loop['difference_m'] * 1000:.4f} mm")
+    payload["service_loop"] = loop
+    return _text_with(raw, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -3239,7 +3489,7 @@ def check_path_clearance(
     paths: str = "[]",
     clearance: Annotated[float, Field(ge=0)] = 0.0,
     ignore: str = "[]",
-    include_hidden: bool = False,
+    include_hidden: bool = True,
     ignore_same_parent: bool = False,
     limit: Annotated[int, Field(ge=1)] = 50,
     keep_probe: bool = False,
@@ -3266,6 +3516,8 @@ def check_path_clearance(
     ends in, which it touches by design). Their hits are still reported apart, located on the
     path (ignored_hits, ignored_violations): check that each is the expected end contact, not a
     real clash a broad fragment hid.
+    include_hidden (default True): hidden components are obstacles too; False leaves them out
+    and names those near the probe in hidden_skipped.
     Returns interference_count and interferences (largest first): component, volume_mm3, box_mm,
     and where on the path: path (when several), leg (points k -> k+1), at_mm_along_path,
     near_corner. clearance_violations, nearest_mm, path_length_mm, `clear`.
@@ -3814,7 +4066,9 @@ def plan_probe_sizes(
         check_stubs; a fan_out dry run gives the fan joins: nothing is drawn).
     plan: JSON {fan_out, paths: [{name, points (m), bend_radii | bend_radius}]} inline or a .json
         file path, as route_follow takes it (active assembly coordinates).
-    Wire walk: path ends within snap_mm (default 1 mm) are one node, each path an edge. A wire end
+    Wire walk: path ends within snap_mm (default 1 mm) are one node, each path an edge; a path end
+        on another path's leg (within snap_mm) splits that path there (a branch partway along it:
+        junctions, per-piece sizes, the busiest piece sizes the probe). A wire end
         'REF.pin' enters the plan at its connector's fan join when the plan fans that connector
         out, else at its stub end; the wire runs along the shortest chain of paths between its
         two ends.
@@ -3918,6 +4172,8 @@ def _probe_sizes(route: str, plan_obj: dict, rule_mm: list, default_diameter: fl
                 q[k] = p[k]
         q.update(diameter=round(s["diameter_mm"] / 1000.0, 7), wire_count=s["wire_count"],
                  wires=s["wires"], sized_by=s["sized_by"])
+        if s.get("pieces"):
+            q["pieces"] = s["pieces"]
         out_paths.append(q)
     pred = _wl.predict_wire_lengths(plan_obj, wires, fan_out=fans, stubs=stubs, snap_mm=snap_mm,
                                     terminations=terms)
@@ -3938,6 +4194,8 @@ def _probe_sizes(route: str, plan_obj: dict, rule_mm: list, default_diameter: fl
         "problems_count": len(problems), "problems": problems[:40], "probe_out": probe_out}
     if 0 < len(sized["outside"]) <= 20:
         summary["outside_wires"] = sized["outside"]
+    if sized.get("junctions"):
+        summary["junctions"] = sized["junctions"][:40]
     nf = (rj.get("stub_check") or {}).get("not_found")
     if nf:
         summary["stubs_not_found"] = nf
@@ -3982,6 +4240,7 @@ def check_plan(
     frame_transform: str = "",
     clearance: Annotated[float, Field(ge=0)] = 0.0,
     ignore: str = "[]",
+    include_hidden: bool = True,
     ignore_own_route: bool = True,
     ignore_ends_mm: Annotated[float, Field(ge=0)] = 0.0,
     default_diameter: Annotated[float, Field(gt=0)] = 0.006,
@@ -4011,7 +4270,9 @@ def check_plan(
        document): frame_component (the route's sub-assembly in top_document), clearance, ignore
        (e.g. the connectors the paths end in), batches of max_paths; ignore_own_route (default
        True) adds `route` to ignore: the route's own drawn cable is no obstacle to its redraw
-       (its hits stay listed as ignored_hits). 'none': no probe.
+       (its hits stay listed as ignored_hits); include_hidden (default True: hidden components
+       are obstacles too; False: probe.hidden_skipped names those left out). A grid built with
+       include_hidden=False adds a probe warning naming its hidden_skipped. 'none': no probe.
        names: JSON list of plan path names to probe only those.
     out_dir: folder for <plan>.probe.json and <plan>.check.json (dry-run check, sizes summary,
        full probe result); default next to the plan file (inline plans: the temp folder).
@@ -4112,7 +4373,7 @@ def check_plan(
                 live_ignore = json.dumps(ign + [route.strip()])
         with timer.step("probe"):
             _, pl, _note = _in_document(top_document, route_doc, "check_plan", full, lambda: _clearance_live(
-                "[]", 0.0, 0.0, "[]", "[]", clearance, live_ignore, False, False, limit, False, max_paths,
+                "[]", 0.0, 0.0, "[]", "[]", clearance, live_ignore, include_hidden, False, limit, False, max_paths,
                 frame_component, probe_out, names))
         full["probe"] = pl
         clear = bool(pl.get("clear"))
@@ -4128,6 +4389,8 @@ def check_plan(
         if pl.get("surface_only_count"):
             verdict["probe"]["surface_only_count"] = pl.get("surface_only_count")
             verdict["probe"]["surface_only_warning"] = pl.get("surface_only_warning")
+        if pl.get("hidden_skipped"):
+            verdict["probe"]["hidden_skipped"] = am.hidden_skipped_summary(pl["hidden_skipped"])
         if not clear:
             why = []
             if pl.get("interference_count"):
@@ -4152,6 +4415,123 @@ def check_plan(
     with open(check_out, "w", encoding="utf-8") as fh:
         json.dump(full, fh, indent=1)
     return "COMPLETED | check_plan | " + json.dumps(verdict, separators=(",", ":"))
+
+
+@mcp.tool(structured_output=False)
+def plan_from_route(
+    route: str = "",
+    sketch: str = "",
+    fan_out: str = "[]",
+    stubs: bool = True,
+    plan_out: str = "",
+    tolerance_mm: Annotated[float, Field(gt=0)] = 0.01,
+    lengths: bool = False,
+    ends: str = "",
+    wires: str = "",
+    snap_mm: Annotated[float, Field(gt=0)] = 1.0,
+) -> str:
+    """Read a drawn route (or plain 3D sketches) back into a route plan (adapter-side, read-only):
+    edit the plan file, then check_plan / route_follow / route_path(paths, fan_out) it.
+    Reads measure_curves(include_geometry) of the ACTIVE assembly (or part) and rebuilds the
+    network from the sketch's lines and arcs: segment ends within tolerance_mm (default 0.01) are
+    one point; each branch between two nodes (where other than two segments meet, or a connection
+    point) becomes one path {name b1.., points (m), bend_radii (m)} with its corners where each
+    arc's two tangents meet (as measure_curves as_route, for a branched sketch too).
+    route: the route sub-assembly (or any component instance holding the sketches, with
+        stubs=False); empty = the active document's own 3D sketches (a part, or the top
+        assembly's create_3d_path sketches). sketch: only this sketch name (e.g. '3DSketch1');
+        default every unsuppressed 3D sketch of it.
+    stubs (route only): reads routing_status(check_stubs) and drops each Routing stub (connection
+        point -> stub end): paths start at the stub ends, as route_path takes them; a stub whose
+        connection point is not on the sketch (connector moved) is a problem.
+    fan_out: the fan_out entries the route was drawn with (JSON list, as route_path): the legs
+        from that connector's stub ends to the node where they meet are dropped and that node is
+        set as the entry's join (unless it has one, or converge); legs that do not meet at one
+        node stay paths and the entry is left out.
+    Paths are listed outward from the stub ends / fan joins, each starting where an earlier one
+    ends (the order route_path draws them in).
+    plan_out: the plan JSON file (default <TEMP>/solidpilot_route_follow/<route>.plan.json).
+    lengths (sketch-only routes, no Routing): also each wire's length along the plan: the
+        filleted paths between its two ends, branches partway along a path included. ends: JSON
+        {label: [x,y,z] m} (connector points on the plan; default its free ends end1..endN);
+        wires: JSON [{name, from, to}] by those labels (default every pair of ends); snap_mm:
+        an end on a node / branch junction tolerance. For a Routing route use plan_probe_sizes
+        (stubs and fan legs included).
+    Returns COMPLETED | plan_from_route | {source, sketches, plan_out, paths {name: filleted mm},
+    fan_out [{connector, join}], dropped {stubs, fan_legs}, nodes, problems_count, problems
+    (first 20), lengths? {ends?, wires {name: mm}, estimated?, outside?, problems?}}."""
+    try:
+        fans = am.load_json_arg(fan_out, "fan_out") or []
+        if not isinstance(fans, list) or not all(isinstance(f, dict) for f in fans):
+            raise ValueError("fan_out: JSON list of objects [{connector, ...}]")
+        end_map = am.load_json_arg(ends, "ends") if ends.strip() else None
+        if end_map is not None and not (isinstance(end_map, dict) and all(
+                isinstance(v, list) and len(v) == 3 for v in end_map.values())):
+            raise ValueError("ends: JSON {label: [x, y, z] m}")
+        wire_list = am.load_json_arg(wires, "wires") if wires.strip() else None
+        if wire_list is not None and not (isinstance(wire_list, list) and all(
+                isinstance(w, dict) and w.get("from") and w.get("to") for w in wire_list)):
+            raise ValueError("wires: JSON [{name, from, to}, ...]")
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ToolError(f"plan_from_route: {exc}") from exc
+    if wire_list is not None:
+        for i, w in enumerate(wire_list):
+            w.setdefault("name", f"W{i + 1}")
+    _, pl = _call_json("measure_curves", {
+        "name": sketch.strip(), "include_2d": False, "resolve_lightweight": False,
+        "include_construction": False, "per_segment": True, "include_geometry": True,
+        "as_route": False})
+    sketches, err = _route_plan.measured_sketches(pl, route.strip())
+    if err:
+        raise ToolError(f"plan_from_route: {err}")
+    if not sketches:
+        raise ToolError(f"plan_from_route: no 3D sketch{' ' + repr(sketch) if sketch.strip() else ''} "
+                        f"in {route.strip() or 'the active document'}")
+    stub_list: list = []
+    if stubs and route.strip():
+        try:
+            _, st = _call_json("routing_status", {"route": route.strip(), "verbose": False,
+                                                  "check_stubs": True, "stub_tolerance_mm": 0.05})
+        except ToolError as exc:
+            raise ToolError(f"plan_from_route: stubs not read ({exc}); a component that is not a "
+                            "Routing route takes stubs=False") from exc
+        stub_list = [s for s in ((st.get("route") or {}).get("stub_check") or {}).get("stubs") or []
+                     if isinstance(s, dict)]
+    res = _route_plan.plan_from_sketches(sketches, stubs=stub_list, fan_out=fans,
+                                         tol=tolerance_mm / 1000.0)
+    plan_obj = res["plan"]
+    if not plan_obj["paths"]:
+        raise ToolError("plan_from_route: no path left (problems: "
+                        + json.dumps(res["problems"][:10]) + ")")
+    plan_out = plan_out.strip() or (
+        _plan_base("", route.strip() or "sketches", "solidpilot_route_follow") + ".plan.json")
+    os.makedirs(os.path.dirname(os.path.abspath(plan_out)), exist_ok=True)
+    with open(plan_out, "w", encoding="utf-8") as fh:
+        json.dump(plan_obj, fh, indent=1)
+    summary = {
+        "source": route.strip() or "(active document)",
+        "sketches": [str(s.get("name")) for s in sketches], "plan_out": plan_out,
+        "paths": {p["name"]: round(_wl.filleted_length(
+            [[v * 1000.0 for v in q] for q in p["points"]],
+            [r * 1000.0 for r in p["bend_radii"]])["length"], 2) for p in plan_obj["paths"]},
+        "fan_out": [{"connector": f.get("connector"), "join": res["joins"].get(f.get("connector"))}
+                    for f in plan_obj["fan_out"]],
+        "dropped": res["dropped"], "nodes": res["nodes"],
+        "problems_count": len(res["problems"]), "problems": res["problems"][:20]}
+    if lengths or end_map is not None or wire_list is not None:
+        ln = _route_plan.sketch_route_lengths(plan_obj, end_map, wire_list, snap_mm)
+        out = {"wires": {w["name"]: w["length_mm"] for w in ln["wires"][:200]}}
+        if end_map is None:
+            out["ends"] = {e["label"]: e["point_mm"] for e in ln["ends"]}
+        est = [w["name"] for w in ln["wires"] if w["estimated"]]
+        if est:
+            out["estimated"] = est
+        if ln["outside"]:
+            out["outside"] = ln["outside"][:40]
+        if ln["problems"]:
+            out["problems"] = ln["problems"][:20]
+        summary["lengths"] = out
+    return "COMPLETED | plan_from_route | " + json.dumps(summary, separators=(",", ":"))
 
 
 def _in_document(target: str, back: str, tool: str, notes: dict, fn):
@@ -4245,6 +4625,7 @@ def find_corridor(
     resolution: Annotated[float, Field(gt=0)] = 0.002,
     frame_component: str = "",
     ignore: str = "[]",
+    include_hidden: bool = True,
     max_candidates: Annotated[int, Field(ge=1)] = 3,
     grid_file: str = "",
     save_grid: str = "",
@@ -4264,7 +4645,9 @@ def find_corridor(
     region: JSON [x0,y0,z0,x1,y1,z1] (m). When omitted, uses the start..end bounding box padded
         by max(margin, 2*bend_radius + diameter + clearance).
     resolution (m, default 0.002): occupancy voxel edge; ignore: JSON list of instance-path
-        fragments passed to occupancy_grid (e.g. '["Harness-1/"]').
+        fragments passed to occupancy_grid (e.g. '["Harness-1/"]'); include_hidden (default
+        True, passed to occupancy_grid): hidden components are obstacles too; False leaves them
+        out (hidden_skipped and a warning name them, also for a grid_file built that way).
     grid_file: reuse a saved occupancy_grid JSON instead of calling SolidWorks.
     save_grid: write the fetched occupancy_grid JSON to this path for later reuse.
     Returns {frame, candidates [{points (m), bend_radii (m), length_mm, corners,
@@ -4312,7 +4695,7 @@ def find_corridor(
             "resolution": resolution,
             "frame_component": frame_component.strip(),
             "ignore": ignore,
-            "include_hidden": False,
+            "include_hidden": include_hidden,
             "dilate": 0.0,
             "time_budget_s": max(time_budget_s, 60.0),
         })
@@ -4359,6 +4742,10 @@ def find_corridor(
         "warnings": res["warnings"],
         "rejected": res["rejected"],
     }
+    if grid.get("hidden_skipped"):
+        payload["hidden_skipped"] = am.hidden_skipped_summary(grid["hidden_skipped"])
+        payload["warnings"] = list(payload["warnings"] or []) + [
+            am.hidden_skipped_warning(grid["hidden_skipped"])]
     if saved_path is not None:
         payload["saved_grid"] = saved_path
     if used_grid_file is not None:
@@ -4603,7 +4990,10 @@ def screenshot(
     focus: JSON list of component names or instance paths (active assembly): zoom on their world
         bounding box (as zoom_box, with margin; returned as focus_box_mm). isolate=True shows only
         them for the capture (SolidWorks' Isolate, left with ExitIsolate afterwards; the display
-        state is not changed).
+        state is not changed). Given with zoom_box, zoom_box sets the view and focus only picks
+        what isolate shows (a small region of a large assembly, isolated and zoomed in one
+        capture). The result's zoomed_on says which framing was used (zoom_box / focus / fit /
+        none).
     hide_sketches: hide sketches and curves for the capture (View > Hide/Show, restored after);
         default = isolate (Isolate hides components only: route sketches of other route
         sub-assemblies stayed in the image). marked_modified=true in the result if the capture
@@ -5078,7 +5468,12 @@ def get_selection() -> str:
       • an EDGE → {type:'edge', i, start, end, mid}              → add_edge_feature(edge_indices='[i]')
       • a VERTEX → {type:'vertex', point:[x,y,z]};  a reference PLANE → {type:'plane', name}
     Returns {selected_count, selection:[...]}. i = -1 if a selected face/edge couldn't be matched to a
-    solid-body index. Read-only: does NOT change state_version and does NOT clear the selection — but call it
+    solid-body index. In an ASSEMBLY each item also gives `component` (instance path of the component
+    the pick belongs to, as component_status prints it; a picked component itself is
+    {type:'component', component}) and `pick_point` ([x,y,z] m, where the user clicked, in the
+    assembly's coordinates); a face/edge `i` is then that component's analyze_assembly(faces|edges,
+    component=...) index (usable in add_mate), while normal / point / start / end stay in the
+    component's part frame; index_note says why i = -1 (e.g. a lightweight component). Read-only: does NOT change state_version and does NOT clear the selection — but call it
     BEFORE any tool that clears the selection (create_sketch, add_edge_feature, extrude cut, etc.), otherwise
     the user's pick is gone. If selected_count is 0, ask the user to click the face/edge they mean."""
     return _call("get_selection", {})
@@ -6001,8 +6396,17 @@ def compare_parts(doc_a: str, doc_b: str, detail: str = "") -> str:
         + offset) for planar faces and by (axis, radius) for cylinders. This is the ONE diagnosis a
         point-query can't do — it turns "which face did my rebuild add/drop?" into one call instead
         of manually pairing two full face lists. Faces are reported with their key attributes + the
-        stable index `i` in their own document."""
-    def _read(doc: str, label: str, want_faces: bool):
+        stable index `i` in their own document.
+
+    detail='features' (optional; 'faces,features' for both): ALSO run analyze_model(features) on
+        both and list the feature-tree differences of B against A: added / removed features (by
+        name: a renamed feature shows as both), suppression_changed, type_changed,
+        definition_changed (other recipe keys, e.g. sketch counts or extrude end condition, with
+        both values), reordered (common features out of order), dimensions_changed (by full name
+        'D1@Sketch1', a -> b in SI and delta), dimensions_added / _removed (on features present in
+        both) and equations_added / _removed. Two versions with the same file name cannot be open
+        at once in SOLIDWORKS: give one of them under another file name."""
+    def _read(doc: str, label: str, want_faces: bool, want_features: bool = False):
         if os.path.isfile(doc):
             r = _call_raw("open_document", {"file_path": os.path.abspath(doc)})
             if r.get("status") != "COMPLETED":
@@ -6018,12 +6422,18 @@ def compare_parts(doc_a: str, doc_b: str, detail: str = "") -> str:
         if want_faces:
             items = _analysis_items(_call_raw("analyze_model", {"analysis_type": "faces", "name": ""}))
             faces = json.loads(items[0]).get("faces", []) if items else []
-        return geo, mass, faces
+        recipe = None
+        if want_features:
+            items = _analysis_items(_call_raw("analyze_model", {"analysis_type": "features", "name": ""}))
+            recipe = json.loads(items[0]) if items else {}
+        return geo, mass, faces, recipe
 
-    want_faces = detail == "faces"
+    details = {d.strip().lower() for d in detail.replace(";", ",").split(",") if d.strip()}
+    want_faces = "faces" in details
+    want_features = "features" in details
     try:
-        geo_a, mass_a, faces_a = _read(doc_a, "A", want_faces)
-        geo_b, mass_b, faces_b = _read(doc_b, "B", want_faces)
+        geo_a, mass_a, faces_a, recipe_a = _read(doc_a, "A", want_faces, want_features)
+        geo_b, mass_b, faces_b, recipe_b = _read(doc_b, "B", want_faces, want_features)
     except RuntimeError as ex:
         return f"FAILED | {ex}"
 
@@ -6069,6 +6479,8 @@ def compare_parts(doc_a: str, doc_b: str, detail: str = "") -> str:
             line += "\n  MISSING: " + _list(missing)
         if extra:
             line += "\n  EXTRA:   " + _list(extra)
+    if want_features:
+        line += "\n" + _feature_diff.format_feature_diff(_feature_diff.diff_features(recipe_a, recipe_b))
     return line
 
 

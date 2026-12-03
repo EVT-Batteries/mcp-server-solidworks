@@ -321,12 +321,9 @@ namespace SolidworksExecution.Services
 
         private static string ReadOnlyLocationOf(string path)
         {
-            string ro = System.Environment.GetEnvironmentVariable("SOLIDPILOT_READONLY_PATHS") ?? "";
-            foreach (var frag in ro.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                string f = frag.Trim();
-                if (f.Length > 0 && path.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0) return f;
-            }
+            string p = (path ?? "").Replace('/', '\\');
+            foreach (var f in ReadOnlyFragments())
+                if (p.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0) return f;
             return null;
         }
     }

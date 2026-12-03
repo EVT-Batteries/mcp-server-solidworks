@@ -12,9 +12,9 @@ Two independent parts:
 
 2. Predicted wire lengths. ``predict_wire_lengths`` walks every from-to wire through a route plan
    (route_path / route_follow ``{fan_out, paths: [{name, points (m), bend_radii | bend_radius}]}``)
-   exactly as plan_probe_sizes does (assembly_math.wire_end_points_mm +
-   size_paths_by_wire_sets) and adds up what SOLIDWORKS will route: the filleted length of each
-   path the wire runs through (tangent arcs at every corner, corridor.corner_tangents), its fan
+   exactly as plan_probe_sizes does (assembly_math.wire_end_points_mm + plan_graph + walk_wires)
+   and adds up what SOLIDWORKS will route: the filleted length of each path (or piece of a path
+   split by a branch starting partway along it) the wire runs through (tangent arcs at every corner, corridor.corner_tangents), its fan
    legs (from a fan_out dry run) and its stubs (connection point -> stub end).
    ``variant_deltas`` compares the same wires across builds / configurations.
 
@@ -487,6 +487,86 @@ def _stub_length_mm(stub: dict | None) -> float | None:
     return _dist([float(v) for v in loc], [float(v) for v in se])
 
 
+def _stations(pts) -> list:
+    st = [0.0]
+    for k in range(len(pts) - 1):
+        st.append(st[-1] + _dist(pts[k], pts[k + 1]))
+    return st
+
+
+def _point_at(pts, st, s) -> list:
+    for k in range(len(pts) - 1):
+        if st[k + 1] >= s and st[k + 1] > st[k]:
+            u = max(0.0, min(1.0, (s - st[k]) / (st[k + 1] - st[k])))
+            return [a + (b - a) * u for a, b in zip(pts[k], pts[k + 1])]
+    return list(pts[-1])
+
+
+def sub_polyline(points, radii, s0: float, s1: float) -> tuple:
+    """The part of a polyline between stations s0 < s1 (arc length from its first point, any
+    unit), with the bend radii of the corners strictly inside it (radii: one per interior point
+    or one number). Returns (points, radii list)."""
+    pts = [[float(v) for v in q] for q in points]
+    st = _stations(pts)
+    rr = radii if isinstance(radii, (list, tuple)) else [float(radii or 0.0)] * max(0, len(pts) - 2)
+    out_pts, out_r = [_point_at(pts, st, s0)], []
+    for k in range(1, len(pts) - 1):
+        if s0 + 1e-9 < st[k] < s1 - 1e-9:
+            out_pts.append(pts[k])
+            out_r.append(float(rr[k - 1]) if k - 1 < len(rr) else 0.0)
+    out_pts.append(_point_at(pts, st, s1))
+    return out_pts, out_r
+
+
+def piece_lengths_mm(graph: dict, plan_paths: list) -> tuple:
+    """Filleted length (mm) of every piece of an assembly_math.plan_graph built from the plan's
+    paths (points in m, bend_radii | bend_radius in m). An unsplit path is one piece of its full
+    filleted length. A path split by a branch junction: each piece is the filleted length of its
+    part of the polyline, exact when the junction lies on a straight stretch (outside every
+    corner's tangent length r tan(theta / 2)); a junction inside a fillet is reported (SOLIDWORKS
+    removes the corner there and the branch misses the arc): a wire using only one of its two
+    pieces is estimated, one running through both is still exact (the pieces add up to the path).
+    Returns (lengths [mm per piece], flagged [(piece before, piece after) per junction inside a
+    fillet], problems [{path, problem}])."""
+    pieces = graph["pieces"]
+    lengths = [0.0] * len(pieces)
+    flagged: list = []
+    problems: list = []
+    pts_mm = [[[float(v) * 1000.0 for v in q] for q in p.get("points") or []] for p in plan_paths]
+    radii = [_path_radii_mm(p) for p in plan_paths]
+    whole = [sum(1 for pc in pieces if pc["path"] == pi) == 1 for pi in range(len(plan_paths))]
+    for k, pc in enumerate(pieces):
+        pi = pc["path"]
+        if whole[pi]:
+            lengths[k] = round(filleted_length(pts_mm[pi], radii[pi])["length"], 3)
+            continue
+        sp, sr = sub_polyline(pts_mm[pi], radii[pi], pc["from_mm"], pc["to_mm"])
+        lengths[k] = filleted_length(sp, sr)["length"]
+    for j in graph["junctions"]:
+        pi, s = j["path"], j["at_mm"]
+        pts = pts_mm[pi]
+        rr = radii[pi]
+        if isinstance(rr, list) and len(rr) != len(pts) - 2:
+            continue  # reported as the path's own problem
+        st = _stations(pts)
+        for c, (th, t) in enumerate(corridor.corner_tangents(pts, rr), start=1):
+            gap = abs(s - st[c])
+            if t <= 1e-9 or th < 1e-7 or gap >= t - 1e-6:
+                continue
+            problems.append({"path": graph["names"][pi], "problem": (
+                f"branch '{j['branch']}' joins it {s:.1f} mm along, {gap:.1f} mm from its corner "
+                f"{c}, inside that corner's fillet (tangent length {t:.1f} mm): SOLIDWORKS "
+                "removes the corner there and the branch misses the arc. Put the branch node on a "
+                "straight leg, at least r*tan(deflection/2) from the corner (lengths through it "
+                "are estimated)")})
+            pair = [q for q, pq in enumerate(pieces) if pq["path"] == pi and (
+                abs(pq["to_mm"] - s) < 1e-3 or abs(pq["from_mm"] - s) < 1e-3)]
+            if len(pair) == 2:
+                flagged.append(tuple(pair))
+            break
+    return lengths, flagged, problems
+
+
 def predict_wire_lengths(
     plan: dict,
     wires: list,
@@ -503,15 +583,20 @@ def predict_wire_lengths(
     fan_out: the fan joins and legs of a route_path fan_out dry run (needed when the plan fans
         connectors out). stubs: routing_status stub_check.stubs [{end, component, location_mm,
         stub_end_mm, direction}].
-    Wire walk as plan_probe_sizes: path ends within snap_mm are one node; a wire end enters at its
-    fan join (fanned connector) or stub end; the wire runs along the shortest chain of paths.
+    Wire walk as plan_probe_sizes: path ends within snap_mm are one node; a path end on another
+    path's interior (within snap_mm) splits that path into pieces (assembly_math.plan_graph); a
+    wire end enters at its fan join (fanned connector) or stub end; the wire runs along the
+    shortest chain of pieces, each counted with its filleted length (piece_lengths_mm: exact on a
+    straight stretch; a junction inside a fillet is a problem and makes the wires that turn there
+    estimated).
     predicted_mm = sum of the filleted lengths of its paths + its fan legs + (include_stubs) its
     two stubs (connection point -> stub end), i.e. what routing_status reports as cut_length_mm
     once drawn. terminations ({"REF.pin" | "REF" | "*": allowance_mm | {allowance_mm, ...}}):
     adds predicted_total_mm = predicted_mm + both allowances (None if an end has none).
     Returns {wires: [{name, from, to, predicted_mm, path_mm, paths, fan_mm [from, to], stub_mm
     [from, to], estimated, predicted_total_mm?}], paths: [{name, length_mm, polyline_mm, fits}],
-    outside (wires with no end on the plan), problems [{wire | path | end | fan, problem}]}."""
+    junctions? [{path, at_mm, branch}], outside (wires with no end on the plan), problems [{wire |
+    path | end | fan, problem}]}."""
     if not isinstance(plan, dict) or not isinstance(plan.get("paths"), list):
         raise TypeError("predict_wire_lengths: plan needs {paths: [...]}")
     stubs = [s for s in stubs or [] if isinstance(s, dict)]
@@ -563,26 +648,30 @@ def predict_wire_lengths(
         )
         if fl["problem"]:
             problems.append({"path": name, "problem": fl["problem"]})
-    sized = am.size_paths_by_wire_sets(paths_mm, wires, ends, [], 0.0, snap_mm)
-    problems += [q for q in sized["problems"] if q.get("problem") != "carries no wire"]
-    on_wire: dict = {}
-    for pi, s in enumerate(sized["paths"]):
-        for wn in s["wires"]:
-            on_wire.setdefault(wn, []).append(pi)
+    graph = am.plan_graph(paths_mm, snap_mm)
+    walk = am.walk_wires(graph, wires, ends, snap_mm)
+    problems += walk["problems"]
+    piece_mm, flagged, junction_problems = piece_lengths_mm(graph, plan_paths)
+    problems += junction_problems
 
     legs, leg_problems = fan_leg_lengths_mm(fans, stubs)
     problems += leg_problems
     stub_by_end = {str(s.get("end")): s for s in stubs if s.get("end")}
-    placed = set(sized["placed"])
     out_wires = []
     for w in wires:
         wname = str(w.get("name"))
-        if wname not in placed:
+        if wname not in walk["routes"]:
             continue
         frm, to = str(w.get("from") or ""), str(w.get("to") or "")
-        pis = on_wire.get(wname, [])
-        path_mm = sum(path_info[pi]["length_mm"] for pi in pis)
-        fan_mm, stub_mm, estimated = [], [], False
+        route = walk["routes"][wname]
+        pis: list = []
+        for k in route:
+            pi = graph["pieces"][k]["path"]
+            if pi not in pis:
+                pis.append(pi)
+        path_mm = sum(piece_mm[k] for k in route)
+        fan_mm, stub_mm = [], []
+        estimated = any((a in route) != (b in route) for a, b in flagged)
         for end in (frm, to):
             lg = legs.get(end)
             fan_mm.append(round(lg["length_mm"], 3) if lg else 0.0)
@@ -616,12 +705,16 @@ def predict_wire_lengths(
                 None if None in a else round(row["predicted_mm"] + a[0] + a[1], 2)
             )
         out_wires.append(row)
-    return {
+    out = {
         "wires": out_wires,
         "paths": path_info,
-        "outside": sized["outside"],
+        "outside": walk["outside"],
         "problems": problems,
     }
+    if graph["junctions"]:
+        out["junctions"] = [{"path": graph["names"][j["path"]], "at_mm": j["at_mm"],
+                             "branch": j["branch"]} for j in graph["junctions"]]
+    return out
 
 
 _LENGTH_FIELDS = ("predicted_mm", "total_cut_length_mm", "cut_length_mm", "length_mm")

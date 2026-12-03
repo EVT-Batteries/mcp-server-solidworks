@@ -65,6 +65,8 @@ namespace SolidworksExecution.Services
                     results.Add($"cx={props[0]:G6}");
                     results.Add($"cy={props[1]:G6}");
                     results.Add($"cz={props[2]:G6}");
+                    if (props.Length > 5) results.Add($"mass={props[5]:G6}");
+                    if (modelDoc is IPartDoc matPart) AddMaterialInfo(modelDoc, matPart, results);
                 }
                 else if (analysisType == "geometry")
                 {
@@ -340,6 +342,63 @@ namespace SolidworksExecution.Services
             }
         }
 
+        // analyze_model(mass_properties) on a part: its material (name + database) for the active
+        // configuration, the density and mass SOLIDWORKS computes for it (active configuration,
+        // system units: kg/m^3, kg), whether the mass is overridden, and, when the material differs
+        // between configurations, materials_by_configuration (JSON {configuration: {material,
+        // database}}). Reading another configuration's material name does not activate it.
+        private static void AddMaterialInfo(IModelDoc2 doc, IPartDoc part, List<string> results)
+        {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            string active = "";
+            try { active = (doc.GetActiveConfiguration() as IConfiguration)?.Name ?? ""; } catch { }
+            string MaterialOf(string cfg, out string db)
+            {
+                db = "";
+                try { return part.GetMaterialPropertyName2(cfg, out db) ?? ""; } catch { return ""; }
+            }
+            string activeDb;
+            string mat = MaterialOf(active, out activeDb);
+            results.Add("material=" + mat);
+            results.Add("material_database=" + (activeDb ?? ""));
+            if (string.IsNullOrEmpty(mat))
+                results.Add("material_note=no material assigned: SOLIDWORKS uses the document's default density");
+            results.Add("configuration=" + active);
+
+            try
+            {
+                if (doc.Extension.CreateMassProperty() is IMassProperty mp)
+                {
+                    mp.UseSystemUnits = true;
+                    results.Add("density_kg_m3=" + mp.Density.ToString("G6", inv));
+                    results.Add("mass_kg=" + mp.Mass.ToString("G6", inv));
+                    try { if (mp.OverrideMass) results.Add("mass_overridden=true"); } catch { }
+                }
+            }
+            catch { }
+
+            // Other configurations: one string call each (capped).
+            string[] cfgs = new string[0];
+            try { cfgs = (doc.GetConfigurationNames() as object[])?.Select(o => o?.ToString() ?? "").ToArray() ?? cfgs; } catch { }
+            if (cfgs.Length <= 1) return;
+            var per = new JObject();
+            bool differ = false;
+            foreach (var cfg in cfgs.Take(100))
+            {
+                string db = activeDb;
+                string m = cfg == active ? mat : MaterialOf(cfg, out db);
+                per[cfg] = new JObject { ["material"] = m, ["database"] = db ?? "" };
+                if (!string.Equals(m, mat, StringComparison.Ordinal)) differ = true;
+            }
+            if (differ)
+            {
+                results.Add("materials_by_configuration=" + per.ToString(Newtonsoft.Json.Formatting.None));
+                results.Add("material_scope_note=density and mass are for the active configuration only");
+            }
+            else
+                results.Add($"material_same_in_configurations={Math.Min(cfgs.Length, 100)}");
+        }
+
         // get_selection — report what the USER currently has selected in the SolidWorks GUI, mapped to the
         // SAME stable indices analyze_model(faces/edges) reports. The INVERSE of index-based selection
         // (ADR-033): instead of the AI telling SW "select face i", the human picks in the GUI and the AI
@@ -374,6 +433,7 @@ namespace SolidworksExecution.Services
                 // a vertex/plane/empty selection costs no body-walk. Same enumeration analyze_model uses, so
                 // the matched index is the one create_sketch(face_index)/add_edge_feature(edge_indices) expect.
                 var partDoc = modelDoc as IPartDoc;
+                bool isAsm = modelDoc is IAssemblyDoc;
                 List<IFace2> allFaces = null;
                 List<IEdge> allEdges = null;
 
@@ -381,23 +441,47 @@ namespace SolidworksExecution.Services
                 for (int s = 1; s <= count; s++)
                 {
                     // GetSelectedObjectType3 → swSelectType_e (inlined ints, ADR-018): 1=EDGES, 2=FACES,
-                    // 3=VERTICES, 4=DATUMPLANES. (Never cast to the swconst enum TYPE → would load swconst.dll.)
+                    // 3=VERTICES, 4=DATUMPLANES, 20=COMPONENTS. (Never cast to the swconst enum TYPE →
+                    // would load swconst.dll.)
                     int t = selMgr.GetSelectedObjectType3(s, -1);
                     object obj = selMgr.GetSelectedObject6(s, -1);
+                    // In an assembly: the component the pick belongs to (instance path as
+                    // component_status prints it). Face / edge indices are then that component's
+                    // analyze_assembly(faces|edges, component=...) indices, not part indices.
+                    IComponent2 owner = null;
+                    if (isAsm)
+                    {
+                        try { owner = selMgr.GetSelectedObjectsComponent4(s, -1) as IComponent2; } catch { }
+                        if (owner == null && t == 20) owner = obj as IComponent2;
+                    }
                     JObject so;
                     if (t == 2 && obj is IFace2 selFace)
                     {
-                        if (allFaces == null) allFaces = FlattenFaces(partDoc);
-                        int i = IndexByJson(allFaces, BuildFaceJson(selFace, -1), BuildFaceJson);
+                        int i;
+                        if (owner != null) i = ComponentEntityIndex(owner, selFace, true);
+                        else
+                        {
+                            if (allFaces == null) allFaces = FlattenFaces(partDoc);
+                            i = IndexByJson(allFaces, BuildFaceJson(selFace, -1), BuildFaceJson);
+                        }
                         so = BuildFaceJson(selFace, i);
                         so["type"] = "face";
                     }
                     else if (t == 1 && obj is IEdge selEdge)
                     {
-                        if (allEdges == null) allEdges = FlattenEdges(partDoc);
-                        int i = IndexByJson(allEdges, BuildEdgeJson(selEdge, -1), BuildEdgeJson);
+                        int i;
+                        if (owner != null) i = ComponentEntityIndex(owner, selEdge, false);
+                        else
+                        {
+                            if (allEdges == null) allEdges = FlattenEdges(partDoc);
+                            i = IndexByJson(allEdges, BuildEdgeJson(selEdge, -1), BuildEdgeJson);
+                        }
                         so = BuildEdgeJson(selEdge, i);
                         so["type"] = "edge";
+                    }
+                    else if (t == 20 && owner != null)
+                    {
+                        so = new JObject { ["type"] = "component" };
                     }
                     else if (t == 3 && obj is IVertex selVert)
                     {
@@ -413,6 +497,29 @@ namespace SolidworksExecution.Services
                     else
                     {
                         so = new JObject { ["type"] = "other", ["sw_type"] = t };
+                    }
+                    if (owner != null)
+                    {
+                        so["component"] = ComponentPath(owner);
+                        if ((t == 1 || t == 2) && (int)so["i"] < 0)
+                        {
+                            int sup = -1;
+                            try { sup = owner.GetSuppression2(); } catch { }
+                            so["index_note"] = sup == 1
+                                ? "component is lightweight (no bodies loaded): resolve it with set_component_state to get the index"
+                                : "not matched to an analyze_assembly index of the component";
+                        }
+                    }
+                    // World pick point (model coordinates of the active document, meters): where the
+                    // user clicked. Face / edge geometry above is in the component's part frame.
+                    if (isAsm && t != 20)
+                    {
+                        try
+                        {
+                            if (selMgr.GetSelectionPoint2(s, -1) is double[] pp && pp.Length >= 3)
+                                so["pick_point"] = new JArray { R6(pp[0]), R6(pp[1]), R6(pp[2]) };
+                        }
+                        catch { }
                     }
                     selArr.Add(so);
                 }
@@ -432,7 +539,7 @@ namespace SolidworksExecution.Services
                     {
                         StateVersion = _guard.GetCurrentStateVersion(),
                         ActiveDocument = modelDoc.GetTitle(),
-                        DocumentType = "PART",
+                        DocumentType = isAsm ? "ASSEMBLY" : "PART",
                         ActiveSketch = (modelDoc.SketchManager.ActiveSketch as IFeature)?.Name,
                         Features = new List<string> { root.ToString(Newtonsoft.Json.Formatting.None) },
                         Dimensions = new List<string>()
@@ -450,6 +557,57 @@ namespace SolidworksExecution.Services
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                     "UNEXPECTED_ERROR", ex.Message);
             }
+        }
+
+        // get_selection in an assembly: the index of a picked face / edge in the enumeration
+        // analyze_assembly(faces|edges, component=...) reports for its component (-1 = no match).
+        // Faces: the component's cached face list (boxes in the component frame, same for every
+        // instance of the file); only faces with the picked face's box are compared (IsSame, else the
+        // geometry record). Edges: the component's own edges, IsSame each, within a time budget.
+        // Read-only: a lightweight component is not resolved (no bodies: -1).
+        private int ComponentEntityIndex(IComponent2 comp, object entity, bool face)
+        {
+            try
+            {
+                if (face)
+                {
+                    var sel = entity as IFace2;
+                    double[] sb = null;
+                    try { sb = sel?.GetBox() as double[]; } catch { }
+                    if (sb == null || sb.Length < 6) return -1;
+                    var faces = ComponentFacesCached(comp, true, out _, out _);
+                    JObject selJson = null;
+                    foreach (var cf in faces)
+                    {
+                        var b = cf.Box;
+                        if (b == null || b.Length < 6) continue;
+                        bool same = true;
+                        for (int k = 0; k < 6 && same; k++) same = Math.Abs(b[k] - sb[k]) <= 1e-8;
+                        if (!same) continue;
+                        try { if (_solidWorks.IsSame(sel, cf.Face) == 1 /* swObjectSame */) return cf.I; } catch { }
+                        if (selJson == null) selJson = BuildFaceJson(sel, -1);
+                        if (JToken.DeepEquals(BuildFaceJson(cf.Face, -1), selJson)) return cf.I;
+                    }
+                    return -1;
+                }
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                int idx = 0;
+                object info;
+                if (comp.GetBodies3((int)swBodyType_e.swSolidBody, out info) is object[] bodies)
+                    foreach (var b in bodies)
+                    {
+                        if (!(b is IBody2 body) || !(body.GetEdges() is object[] es)) continue;
+                        foreach (var e in es)
+                        {
+                            if (e == null) continue;
+                            try { if (_solidWorks.IsSame(entity, e) == 1) return idx; } catch { }
+                            idx++;
+                            if (watch.Elapsed.TotalSeconds > 30) return -1;
+                        }
+                    }
+            }
+            catch { }
+            return -1;
         }
 
         // Flatten all solid-body faces / edges in the SAME order analyze_model walks (GetBodies2(swSolidBody,

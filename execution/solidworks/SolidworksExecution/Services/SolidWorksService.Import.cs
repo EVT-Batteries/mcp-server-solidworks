@@ -51,6 +51,10 @@ namespace SolidworksExecution.Services
                 if (!target.EndsWith(".sldprt", StringComparison.OrdinalIgnoreCase))
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "INVALID_PARAMETER", "save_as must be a .SLDPRT path.");
+                string blockTarget = SaveBlockReason(target, null);
+                if (blockTarget != null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "SAVE_REFUSED", blockTarget + ": pass save_as with a writable .SLDPRT path.");
                 if (File.Exists(target) && !overwrite)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "FILE_EXISTS", "'" + target + "' already exists. Open it with open_document, or pass overwrite=true to import again.");

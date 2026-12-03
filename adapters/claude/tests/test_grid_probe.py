@@ -3,6 +3,7 @@
 import itertools
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -292,3 +293,61 @@ def test_sample_path_arc_lengths_and_legs():
     assert ss == sorted(ss) and ss[0] == 0.0 and ss[-1] == pytest.approx(length)
     assert max(b - a for a, b in itertools.pairwise(ss)) <= 0.0005 + 1e-9
     assert {leg for _, _, leg, _ in samples} == {0, 1}
+
+
+# ---------------------------------------------------------------------------
+# Grid file cache
+# ---------------------------------------------------------------------------
+def test_grid_file_decoded_once_and_reread_when_rewritten(tmp_path, monkeypatch):
+    gp.clear_cache()
+    reads = []
+    real_read = gp._read_grid
+    monkeypatch.setattr(gp, "_read_grid", lambda g: reads.append(g) or real_read(g))
+    built = []
+    real_probe = gp.GridProbe
+    monkeypatch.setattr(
+        gp, "GridProbe", lambda g, r: built.append(r) or real_probe(g, r)
+    )
+    f = tmp_path / "grid.json"
+    f.write_text(json.dumps(BOX_GRID), encoding="utf-8")
+    through = [_mm(5, 30, 30), _mm(95, 30, 30)]
+
+    first = gp.probe_grid(str(f), points=through, diameter=0.004)
+    second = gp.probe_grid(str(f), points=through, diameter=0.004)
+    assert len(reads) == 1 and len(built) == 1  # neither re-read nor re-decoded
+    assert (first["grid_cache"], second["grid_cache"]) == ("read", "hit")
+    assert second["paths"] == first["paths"] and first["paths"][0]["clear"] is False
+
+    # Another reach (diameter) reuses the parsed file but builds its own probe.
+    gp.probe_grid(str(f), points=through, diameter=0.006)
+    assert len(reads) == 1 and len(built) == 2
+
+    # Rewritten without the obstacle: new key (size and mtime), read again, now clear.
+    st = f.stat()
+    f.write_text(json.dumps(_grid((50, 30, 30), [])), encoding="utf-8")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    third = gp.probe_grid(str(f), points=through, diameter=0.004)
+    assert len(reads) == 2 and third["grid_cache"] == "read"
+    assert third["paths"][0]["clear"] is True
+    gp.clear_cache()
+
+
+def test_grid_payload_dict_is_not_cached():
+    gp.clear_cache()
+    out = gp.probe_grid(
+        BOX_GRID, points=[_mm(5, 50, 30), _mm(95, 50, 30)], diameter=0.004
+    )
+    assert "grid_cache" not in out and not gp._GRID_CACHE and not gp._PROBE_CACHE
+
+
+def test_grid_with_hidden_skipped_warns():
+    g = dict(
+        BOX_GRID,
+        hidden_skipped={
+            "count": 2,
+            "largest": [{"component": "Cover-1", "size_mm": [400, 300, 2]}],
+            "components": ["Cover-1", "Lid-1"],
+        },
+    )
+    out = gp.probe_grid(g, points=[_mm(5, 50, 30), _mm(95, 50, 30)], diameter=0.004)
+    assert any("2 hidden component(s)" in w and "Cover-1" in w for w in out["warnings"])

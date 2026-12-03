@@ -35,7 +35,7 @@ namespace SolidworksExecution.Services
                 var wanted = ParseNameList(p?["components"]);
                 bool coincident = p?.Value<bool?>("treat_coincidence_as_interference") ?? false;
                 bool subAsmAsComponents = p?.Value<bool?>("treat_subassemblies_as_components") ?? false;
-                bool includeHidden = p?.Value<bool?>("include_hidden") ?? false;
+                bool includeHidden = p?.Value<bool?>("include_hidden") ?? true;
                 bool resolveAll = p?.Value<bool?>("resolve_lightweight") ?? false;
                 double clearance = p?.Value<double?>("clearance") ?? 0.0;
                 int limit = p?.Value<int?>("limit") ?? 100;
@@ -82,6 +82,7 @@ namespace SolidworksExecution.Services
                 var result = new JObject { ["assembly"] = modelDoc.GetTitle() };
                 var near = new List<IComponent2>();
                 var skippedLight = new List<string>();
+                var hidden = new HiddenSkips();
                 if (targets.Count > 0)
                 {
                     // Neighbours: the leaf components whose bounding box comes within the clearance
@@ -101,7 +102,7 @@ namespace SolidworksExecution.Services
                     if (asm.GetComponents(true) is object[] tops)
                         foreach (var o in tops)
                             if (o is IComponent2 c)
-                                CollectNear(asm, c, boxes, margin, targetPaths, includeHidden, near, skippedLight, 0);
+                                CollectNear(asm, c, boxes, margin, targetPaths, includeHidden, near, skippedLight, 0, hidden);
                     Profiler.Phase("surface_only_check").Count = near.Count;
                     result["checked"] = new JArray(targetPaths.ToArray());
                     result["neighbours_checked"] = near.Count;
@@ -142,7 +143,18 @@ namespace SolidworksExecution.Services
                         }).ToArray());
                     else if (!compact) result["neighbours"] = new JArray(near.Select(ComponentPath).ToArray());
                 }
-                else result["checked"] = "all components";
+                else
+                {
+                    result["checked"] = "all components";
+                    // Interference Detection leaves hidden bodies out (IgnoreHiddenBodies): name them.
+                    if (!includeHidden)
+                    {
+                        Profiler.Phase("collect_hidden");
+                        if (asm.GetComponents(true) is object[] all)
+                            foreach (var o in all)
+                                CollectHidden(o as IComponent2, hidden, 0);
+                    }
+                }
 
                 // Interference Detection. With a selection, SolidWorks checks the selected components.
                 Profiler.Phase(null);
@@ -297,6 +309,9 @@ namespace SolidworksExecution.Services
                     result["warning"] = stillLight + " components are lightweight: SolidWorks may leave them out. Pass resolve_lightweight=true for a complete check.";
                 else if (skippedLight.Count > 0)
                     result["warning"] = skippedLight.Count + " lightweight components have no bounding box and were not checked. Pass resolve_lightweight=true to include them.";
+                result["include_hidden"] = includeHidden;
+                var hj = hidden.ToJson();
+                if (hj != null) result["hidden_skipped"] = hj;
                 result["clear"] = total == 0 && clearanceOk && !result.ContainsKey("warning") && !result.ContainsKey("surface_only_warning");
 
                 return ReadOnlyResponse(request, modelDoc, result);
@@ -398,13 +413,29 @@ namespace SolidworksExecution.Services
         // Collects the leaf components under `c` whose box comes within `margin` of one of `boxes`.
         // Skips suppressed (and, by default, hidden) components and the named components themselves.
         private void CollectNear(IAssemblyDoc asm, IComponent2 c, List<double[]> boxes, double margin,
-            List<string> targetPaths, bool includeHidden, List<IComponent2> near, List<string> skippedLight, int depth)
+            List<string> targetPaths, bool includeHidden, List<IComponent2> near, List<string> skippedLight, int depth,
+            HiddenSkips hidden = null)
         {
             if (c == null || depth > 30) return;
             int state;
             using (Profiler.Tally("near_state")) state = SafeSuppression(c);
             if (state == 0) return;
-            using (Profiler.Tally("near_state")) if (!includeHidden && SafeVisible(c) == 0) return;
+            bool skipHidden;
+            using (Profiler.Tally("near_state")) skipHidden = !includeHidden && SafeVisible(c) == 0;
+            if (skipHidden)
+            {
+                // Left out on request, but named when its box comes within the margin.
+                if (hidden != null)
+                {
+                    string hp = ComponentPath(c);
+                    if (!IsUnder(hp, targetPaths))
+                    {
+                        var hb = ComponentBox(c);
+                        if (hb == null || boxes.Any(b => BoxesWithin(b, hb, margin))) hidden.Add(hp, hb);
+                    }
+                }
+                return;
+            }
             string path = ComponentPath(c);
             if (IsUnder(path, targetPaths)) return;
             // An ancestor of a named component: look at its other children.
@@ -436,7 +467,7 @@ namespace SolidworksExecution.Services
             if (kids != null && kids.Length > 0)
             {
                 foreach (var k in kids)
-                    CollectNear(asm, k as IComponent2, boxes, margin, targetPaths, includeHidden, near, skippedLight, depth + 1);
+                    CollectNear(asm, k as IComponent2, boxes, margin, targetPaths, includeHidden, near, skippedLight, depth + 1, hidden);
                 return;
             }
             if (isAssembly) return;   // an empty sub-assembly
@@ -449,6 +480,19 @@ namespace SolidworksExecution.Services
                 c = r;
             }
             near.Add(c);
+        }
+
+        // The top-most hidden (unsuppressed) components under `c`, for a whole-assembly check with
+        // include_hidden=false (a hidden sub-assembly is one entry).
+        private static void CollectHidden(IComponent2 c, HiddenSkips hidden, int depth)
+        {
+            if (c == null || depth > 30) return;
+            if (SafeSuppression(c) == 0) return;
+            if (SafeVisible(c) == 0) { hidden.Add(ComponentPath(c), ComponentBox(c)); return; }
+            object[] kids = null;
+            try { kids = c.GetChildren() as object[]; } catch { }
+            if (kids != null)
+                foreach (var k in kids) CollectHidden(k as IComponent2, hidden, depth + 1);
         }
 
         // Minimum distance between two components, in meters; -1 when SolidWorks cannot measure

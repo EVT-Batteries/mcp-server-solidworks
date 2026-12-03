@@ -72,6 +72,7 @@ namespace SolidworksExecution.Controllers
                 ["stateVersion"] = _guard.GetCurrentStateVersion(),
                 ["serverTimeUtc"] = DateTime.UtcNow.ToString("o"),
             };
+            SolidWorksService.AddServerInfo(info);   // read-only paths, exe: also while busy
             try
             {
                 var com = StaExecutor.Instance.Run(() => _service.GetHealthInfo(), "health",
@@ -114,6 +115,7 @@ namespace SolidworksExecution.Controllers
                 ["stateVersion"] = _guard.GetCurrentStateVersion(),
                 ["serverTimeUtc"] = DateTime.UtcNow.ToString("o"),
             };
+            SolidWorksService.AddServerInfo(info);
             try
             {
                 var com = StaExecutor.Instance.Run(() => _service.EnsureReady());
@@ -236,8 +238,9 @@ namespace SolidworksExecution.Controllers
                 response = StaExecutor.Instance.Run(() =>
                 {
                     Profiler.BeginCall(request.Tool, request.OperationId, request.Profile, arrived);
+                    SolidWorksService.SetRequestReadOnlyPaths(request.ReadOnlyPaths);
                     try { return Dispatch(request); }
-                    finally { profile = Profiler.EndCall(); }
+                    finally { profile = Profiler.EndCall(); SolidWorksService.SetRequestReadOnlyPaths(null); }
                 }, $"{request.Tool} op={request.OperationId}", StaExecutor.DefaultStartTimeout);
             }
             catch (StaBusyException busy)

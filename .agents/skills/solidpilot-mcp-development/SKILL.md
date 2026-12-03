@@ -65,7 +65,8 @@ description: >-
   not this one's. Compare the adapter's start time with the change (the profile file name and
   the `adapter.log` lines carry its PID; `Get-CimInstance Win32_Process` its start), or run the
   working tree with `adapters/claude/tool_call.py`. A stale adapter drops unknown parameters
-  silently and an old default looks like a bug.
+  silently and an old default looks like a bug; `ensure_ready` and every tool error report
+  `adapter_stale=true` when the adapter's code or the contract changed on disk since it started.
 - **`adapter.log` holds only real calls**: the tests log into their own folder (autouse fixture
   in `tests/conftest.py`). Keep new tests on it; fake calls in the real log read like another
   session driving SOLIDWORKS.

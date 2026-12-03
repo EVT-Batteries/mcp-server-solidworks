@@ -1181,6 +1181,9 @@ namespace SolidworksExecution.Services
                 if (bodyIndex < 0 || string.IsNullOrEmpty(filePath))
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "MISSING_PARAMETER", "body_index (>= 0) and file_path (.sldprt) are required.");
+                string blockBody = SaveBlockReason(filePath, null);
+                if (blockBody != null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SAVE_REFUSED", blockBody);
 
                 var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
                 var partDoc = modelDoc as IPartDoc;

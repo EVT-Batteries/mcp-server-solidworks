@@ -31,3 +31,30 @@ Unreviewed (taken by the agent without the user; confirm or reverse):
   component box when a body box is not inside it); `route_path` draws with
   `DisplayWhenAdded` / `EnableGraphicsUpdate` off and redraws the view once after (gain
   unproven beyond ~10-20 %); `ISldWorks.CommandInProgress` not used (no measurable gain).
+- 2026-12-03, clash checks: `include_hidden` defaults to true on `occupancy_grid`,
+  `check_path_clearance`, `check_interference`, `check_plan` and `find_corridor` (a hidden part
+  is still there); display-only readers keep false. A whole-assembly `check_interference` now
+  passes `IgnoreHiddenBodies=false` and may be slower.
+- 2026-12-03, read-only paths: the save guard uses the union of the exe's fragments and the
+  adapter's (sent with every request); the adapter refuses a file-writing call when the exe
+  lacks one of its fragments (or `/health` is unreadable) and never restarts the exe itself;
+  `check_path_clearance`'s probe part (saved under `%TEMP%`) is not guarded; `analyze_drawing`
+  of a DWG inside a read-only location is now refused (its DXF export goes next to the source).
+- 2026-12-03, `adapter_stale` hashes the contract and every `adapters/claude/*.py` (tests
+  excluded), size and modified time first.
+- 2026-12-03, `delete_components` keeps refusing nested components (deleting from the top would
+  edit the sub-assembly in context and may open a blocking dialog); the error names the parent
+  file and the inner path.
+- 2026-12-03, `get_selection` stays read-only: a lightweight component is not resolved (its
+  index stays -1 with `index_note`); the edge match is limited to 30 s.
+- 2026-12-03, `replace_component` matches replaced instances by component ID, then name, then
+  nearest transform; the box cache records each sub-assembly's open-document update stamp and
+  file write time.
+- 2026-12-03, service loop: `max_size_m` limits the loop's extent across the leg; `station_m` is
+  the distance to the loop's first corner; a circle loop takes the leg from station - 2R to
+  station + 3R (a shallow jog brings the route back onto the leg); `min_radius_m` defaults to
+  `bend_radius`; the solver lives in the adapter (`service_loop.py`), not in C#.
+- 2026-12-03, `plan_from_route` is a new adapter tool reading `measure_curves(include_geometry)`
+  (`as_route` returns only the first chain of a branched sketch); it refuses a file with several
+  instances; a split path is sized by its thickest piece; `compare_parts` matches features by
+  name (a rename shows as removed + added).

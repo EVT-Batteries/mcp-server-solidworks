@@ -891,3 +891,40 @@ def format_activity(result: dict) -> str:
             lines.append(f"grab: {grab['path']} {grab['width']}x{grab['height']}{note}")
     lines.extend(f"WARNING {w}" for w in result["warnings"])
     return "\n".join(lines) if lines else "no SOLIDWORKS process"
+
+
+def open_dialogs_note(
+    pid: int | None = None, api=None, max_dialogs: int = 6, max_text: int = 300
+) -> str:
+    """' | open_dialogs=...': the open SOLIDWORKS dialogs (title, text, buttons) and whether
+    each process's UI thread answers, for an error text (a TIMEOUT). No CPU sampling, no grab."""
+    result = sw_activity(cpu_window_s=0, dialogs=True, pid=pid, api=api)
+    procs = result["processes"]
+    if not procs:
+        return " | open_dialogs=none (no SOLIDWORKS process)"
+    several = len(procs) > 1
+    items: list[str] = []
+    for e in procs:
+        for d in e.get("dialogs") or []:
+            part = (f"pid {e['pid']} " if several else "") + f"'{d['title']}'"
+            if d["text"]:
+                text = " / ".join(d["text"])
+                part += " text: " + (
+                    text if len(text) <= max_text else text[:max_text] + "..."
+                )
+            if d["buttons"]:
+                part += " buttons: " + " ".join(f"[{b}]" for b in d["buttons"])
+            items.append(part)
+    ui = ", ".join(
+        (f"pid {e['pid']} " if several else "") + f"ui_responding={e['ui_responding']}"
+        for e in procs
+    )
+    if not items:
+        return f" | open_dialogs=none ({ui})"
+    more = f"; ... {len(items) - max_dialogs} more" if len(items) > max_dialogs else ""
+    return (
+        f" | open_dialogs={len(items)} ({ui}): "
+        + "; ".join(items[:max_dialogs])
+        + more
+        + " (answer with answer_dialog, or ask the user)"
+    )

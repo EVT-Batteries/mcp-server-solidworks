@@ -48,7 +48,7 @@ namespace SolidworksExecution.Services
                 var p = request.Params as JObject;
                 double clearance = p?.Value<double?>("clearance") ?? 0.0;
                 int limit = p?.Value<int?>("limit") ?? 50;
-                bool includeHidden = p?.Value<bool?>("include_hidden") ?? false;
+                bool includeHidden = p?.Value<bool?>("include_hidden") ?? true;
                 bool ignoreSameParent = p?.Value<bool?>("ignore_same_parent") ?? false;
                 keep = p?.Value<bool?>("keep_probe") ?? false;
                 var ignore = ParseNameList(p?["ignore"]);
@@ -221,7 +221,8 @@ namespace SolidworksExecution.Services
                     if (ignoredViolations.Count > 0) result["ignored_violations"] = ignoredViolations;
                 }
                 foreach (var k in new[] { "warning", "lightweight_not_checked", "resolved_from_lightweight_count",
-                                          "surface_only_count", "surface_only_neighbours", "surface_only_warning" })
+                                          "surface_only_count", "surface_only_neighbours", "surface_only_warning",
+                                          "include_hidden", "hidden_skipped" })
                     if (ir[k] != null) result[k] = ir[k];
                 if (buildWarnings.Count > 0) result["path_warnings"] = buildWarnings;
                 if (unswept.Count > 0) result["unswept_paths"] = unswept;

@@ -18,10 +18,18 @@ detail smaller than a voxel is lost. Keep margin >= one voxel where it matters a
 final route with check_path_clearance in the live assembly. Space outside the grid box is
 unknown: samples there are reported as outside_grid runs (not clear), and obstacles just
 outside the box are not seen by samples near its faces.
+
+A grid FILE is decoded once: the parsed JSON is kept per (path, modification time, size) and the
+probe built on it (decoded occupancy, inflated map) per (file key, reach), in small LRU caches,
+so repeated probes of one grid (check_plan iterations) skip the read and the decode. A rewritten
+file has a new key and is read again.
 """
 
 import json
 import math
+import os
+import stat
+from collections import OrderedDict
 from pathlib import Path
 
 import assembly_math as am
@@ -50,8 +58,59 @@ def _json(value, name: str):
     return value
 
 
+GRID_CACHE_SIZE = 4  # decoded grid files kept (JSON payloads)
+PROBE_CACHE_SIZE = 2  # probes kept (decoded + inflated maps: the expensive part)
+_GRID_CACHE: OrderedDict = OrderedDict()
+_PROBE_CACHE: OrderedDict = OrderedDict()
+
+
+def clear_cache() -> None:
+    """Forget every cached grid file and probe."""
+    _GRID_CACHE.clear()
+    _PROBE_CACHE.clear()
+
+
+def _file_key(grid) -> tuple | None:
+    """(normalized path, mtime_ns, size) when `grid` names an existing file, else None."""
+    if isinstance(grid, Path):
+        grid = str(grid)
+    if not isinstance(grid, str) or not grid.strip() or grid.lstrip()[:1] in ("{", "["):
+        return None
+    try:
+        st = os.stat(grid)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (os.path.normcase(os.path.abspath(grid)), st.st_mtime_ns, st.st_size)
+
+
+def _cache_put(cache: OrderedDict, key, value, size: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > size:
+        cache.popitem(last=False)
+
+
+def _load_grid_keyed(grid) -> tuple[dict, tuple | None, bool]:
+    """(grid payload, file key or None, cache hit)."""
+    key = _file_key(grid)
+    if key is not None and key in _GRID_CACHE:
+        _GRID_CACHE.move_to_end(key)
+        return _GRID_CACHE[key], key, True
+    g = _read_grid(grid)
+    if key is not None:
+        _cache_put(_GRID_CACHE, key, g, GRID_CACHE_SIZE)
+    return g, key, False
+
+
 def load_grid(grid) -> dict:
-    """An occupancy_grid payload (dict) or the path of the JSON file written with out_path."""
+    """An occupancy_grid payload (dict) or the path of the JSON file written with out_path
+    (cached per path, modification time and size: treat the result as read-only)."""
+    return _load_grid_keyed(grid)[0]
+
+
+def _read_grid(grid) -> dict:
     g = _json(grid, "grid_file")
     if not isinstance(g, dict):
         raise GridProbeError("grid_file must hold a JSON object")
@@ -465,7 +524,7 @@ def probe_grid(
         raise GridProbeError("step_mm must be > 0")
     if limit < 1:
         raise GridProbeError("limit must be >= 1")
-    g = load_grid(grid)
+    g, gkey, ghit = _load_grid_keyed(grid)
     plist = collect_paths(
         points=points,
         paths=paths,
@@ -512,7 +571,15 @@ def probe_grid(
         return (s if _free(path, 0) else 0.0, s if _free(path, 1) else 0.0)
 
     reach = max(p["diameter"] / 2.0 + max(p.get("margin", margin), 0.0) for p in plist)
-    probe = GridProbe(g, reach + max(search_mm, 0.0) / 1000.0)
+    reach_m = reach + max(search_mm, 0.0) / 1000.0
+    pkey = (gkey, reach_m) if gkey is not None else None
+    probe = _PROBE_CACHE.get(pkey) if pkey is not None else None
+    if probe is None:
+        probe = GridProbe(g, reach_m)
+        if pkey is not None:
+            _cache_put(_PROBE_CACHE, pkey, probe, PROBE_CACHE_SIZE)
+    else:
+        _PROBE_CACHE.move_to_end(pkey)
     warnings = []
     if g.get("truncated"):
         warnings.append(
@@ -522,6 +589,8 @@ def probe_grid(
         warnings.append(
             "grid skipped lightweight components: their space shows as free"
         )
+    if g.get("hidden_skipped"):
+        warnings.append(am.hidden_skipped_warning(g["hidden_skipped"]))
     results = [
         probe.probe(
             p,
@@ -558,6 +627,8 @@ def probe_grid(
         },
         "warnings": warnings,
     }
+    if gkey is not None:
+        out["grid_cache"] = "hit" if ghit else "read"
     if xf:
         out["frame_transform"] = xf
     return out

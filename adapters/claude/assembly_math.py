@@ -5,6 +5,7 @@ translation (m) + scale, applied to row vectors: world = p . R + t.
 """
 
 import heapq
+import itertools
 import json
 import math
 import os
@@ -458,8 +459,8 @@ def follow_plan(
 ) -> tuple[dict, list]:
     """Move each FREE end of the plan's paths onto its nearest candidate (a connector stub end or a
     fan join, [(label, [x,y,z] m)]), and its lead point(s) by the same vector.
-    A free end is a path end that coincides (10 um) with no point of another path: breakouts and
-    junction nodes stay. lead_points: {"<path>.start" | "<path>.end": n} moves n interior points
+    A free end is a path end that coincides (10 um) with no point of another path and lies on no
+    other path's polyline (a branch starting partway along it): breakouts and junction nodes stay. lead_points: {"<path>.start" | "<path>.end": n} moves n interior points
     next to that end (default 1, never the other end). Ends with no candidate within max_move stay
     and are reported. Returns (new plan, moves)."""
     lead_points = lead_points or {}
@@ -479,6 +480,13 @@ def follow_plan(
             pt = pts[k]
             if owners.get(_key(pt), set()) - {pi}:
                 continue  # shared with another path: a node
+            if any(
+                oi != pi
+                and len(op.get("points") or []) > 1
+                and project_on_polyline(op["points"], pt)[0] <= 1e-5
+                for oi, op in enumerate(paths)
+            ):
+                continue  # on another path's leg: a branch node partway along it
             ranked = sorted(candidates, key=lambda c: norm(sub(c[1], pt)))
             if not ranked:
                 break
@@ -749,45 +757,98 @@ def wire_end_points_mm(stubs: list, fans: list) -> tuple[dict, list]:
     return ends, problems
 
 
-def size_paths_by_wire_sets(
-    paths_mm: list,
-    wires: list,
-    end_points_mm: dict,
-    rule: list,
-    default_mm: float,
-    snap_mm: float = 1.0,
-) -> dict:
-    """Which wires run through each path of a route plan, and the bundle diameter there.
-    paths_mm: [{name, points [[x,y,z] mm, ...]}]: the plan's polylines; their END points are the
-    graph nodes (ends within snap_mm are one node), each path an edge. wires: [{name, from, to
-    ('REF.pin'), diameter_mm}]. end_points_mm: {'REF.pin': [x,y,z] mm}: where each wire end
-    enters the plan (its connector's fan join, else its stub end); an end sits on the node
-    nearest to it within snap_mm. Each wire with both ends on the plan runs along the shortest
-    chain of paths between them. rule / default_mm: see covering_diameter_mm.
-    Returns {paths: [{name, wire_count, wires, diameter_mm, sized_by, bundle_estimate_mm}],
-    placed, outside (wires with no end on the plan: another stage), problems [{wire | path,
-    problem}] (one end off the plan, no chain of paths between the ends, a path with no wire)}."""
+def project_on_polyline(points, q) -> tuple:
+    """(distance, station, foot) of point q on a polyline (any unit): the nearest point of the
+    polyline (foot), its distance from q and its arc-length station from the first point."""
+    best = (math.inf, 0.0, [float(v) for v in points[0]])
+    s0 = 0.0
+    for k in range(len(points) - 1):
+        a, b = points[k], points[k + 1]
+        ab = sub(b, a)
+        l2 = dot(ab, ab)
+        leg = math.sqrt(l2)
+        u = 0.0 if l2 <= 0.0 else max(0.0, min(1.0, dot(sub(q, a), ab) / l2))
+        foot = add(a, scale(ab, u))
+        d = norm(sub(q, foot))
+        if d < best[0] - 1e-12:
+            best = (d, s0 + u * leg, foot)
+        s0 += leg
+    return best
+
+
+def plan_graph(paths_mm: list, snap_mm: float = 1.0) -> dict:
+    """The wire-walk graph of a route plan (mm; the plan itself is not changed).
+    paths_mm: [{name, points [[x,y,z] mm, ...]}]. Path END points are the nodes (ends within
+    snap_mm are one node). A path end lying on the INTERIOR of another path (within snap_mm of
+    its polyline, away from that path's own end nodes) is a branch junction: the host path is
+    split there into pieces, so a wire can enter or leave it partway.
+    Returns {nodes [[x,y,z] mm], ends [[a, b] | None per path], lengths [polyline mm per path],
+    pieces [{path, a, b, from_mm, to_mm, length_mm}] (stations along the host; one piece per
+    unsplit path, in path order), junctions [{path (host index), at_mm (station on the host),
+    node, point_mm (the foot on the host), off_mm (branch end to the host), branch (path name)}]}.
+    """
     nodes: list = []
 
     def node(q) -> int:
         for i, n in enumerate(nodes):
             if norm(sub(n, q)) <= snap_mm:
                 return i
-        nodes.append(list(q))
+        nodes.append([float(v) for v in q])
         return len(nodes) - 1
 
-    names, lengths, adj = [], [], {}
+    names, pts_of, ends, lengths = [], [], [], []
     for pi, p in enumerate(paths_mm):
-        pts = p.get("points") or []
+        pts = [[float(v) for v in q] for q in p.get("points") or []]
         names.append(str(p.get("name") or f"path{pi}"))
+        pts_of.append(pts)
         lengths.append(_polyline_length(pts) if len(pts) > 1 else 0.0)
-        if len(pts) < 2:
-            continue
-        a, b = node(pts[0]), node(pts[-1])
-        adj.setdefault(a, []).append((b, pi))
-        adj.setdefault(b, []).append((a, pi))
+        ends.append([node(pts[0]), node(pts[-1])] if len(pts) > 1 else None)
 
-    def end_node(end: str) -> tuple[int | None, str]:
+    cuts: list = [[] for _ in paths_mm]  # per host: [(station, node)]
+    junctions: list = []
+    for bj, be in enumerate(ends):
+        if be is None:
+            continue
+        for k, nid in ((0, be[0]), (-1, be[1])):
+            q = pts_of[bj][k]
+            for hi, he in enumerate(ends):
+                if he is None or hi == bj or nid in he:
+                    continue
+                if any(n == nid for _, n in cuts[hi]):
+                    continue
+                d, s, foot = project_on_polyline(pts_of[hi], q)
+                if d > snap_mm or not 1e-6 < s < lengths[hi] - 1e-6:
+                    continue
+                cuts[hi].append((s, nid))
+                junctions.append({"path": hi, "at_mm": round(s, 4), "node": nid,
+                                  "point_mm": [round(v, 4) for v in foot],
+                                  "off_mm": round(d, 4), "branch": names[bj]})
+
+    pieces: list = []
+    for pi, e in enumerate(ends):
+        if e is None:
+            continue
+        stops = [(0.0, e[0])] + sorted(cuts[pi]) + [(lengths[pi], e[1])]
+        for (s0, a), (s1, b) in itertools.pairwise(stops):
+            pieces.append({"path": pi, "a": a, "b": b, "from_mm": s0, "to_mm": s1,
+                           "length_mm": s1 - s0})
+    return {"nodes": nodes, "ends": ends, "lengths": lengths, "names": names,
+            "pieces": pieces, "junctions": junctions}
+
+
+def walk_wires(graph: dict, wires: list, end_points_mm: dict, snap_mm: float = 1.0) -> dict:
+    """Walk every from-to wire through a plan_graph: a wire end 'REF.pin' sits on the node nearest
+    to its point in end_points_mm within snap_mm, and the wire runs along the shortest chain of
+    pieces (Dijkstra on piece length) between its two ends.
+    Returns {routes {wire name: [piece index, ...] in walk order}, placed, outside (no end on the
+    plan: another stage), problems [{wire, problem}] (one end off the plan, no chain)}."""
+    nodes, pieces = graph["nodes"], graph["pieces"]
+    adj: dict = {}
+    for k, pc in enumerate(pieces):
+        adj.setdefault(pc["a"], []).append((pc["b"], k))
+        adj.setdefault(pc["b"], []).append((pc["a"], k))
+
+    def end_node(end: str) -> tuple:
         q = end_points_mm.get(end)
         if q is None:
             return None, "no position (no stub end or fan join found for it)"
@@ -800,7 +861,6 @@ def size_paths_by_wire_sets(
         return None, f"nearest path end {d:.1f} mm away"
 
     def chain(a: int, b: int) -> list | None:
-        """Path indices from node a to node b, shortest by length (Dijkstra)."""
         best = {a: 0.0}
         prev: dict = {a: None}
         heap = [(0.0, a)]
@@ -809,20 +869,20 @@ def size_paths_by_wire_sets(
             if u == b:
                 out = []
                 while prev[u] is not None:
-                    u, pi = prev[u]
-                    out.append(pi)
+                    u, k = prev[u]
+                    out.append(k)
                 return out[::-1]
             if d > best.get(u, float("inf")):
                 continue
-            for v, pi in adj.get(u, []):
-                nd = d + lengths[pi]
+            for v, k in adj.get(u, []):
+                nd = d + pieces[k]["length_mm"]
                 if nd < best.get(v, float("inf")):
                     best[v] = nd
-                    prev[v] = (u, pi)
+                    prev[v] = (u, k)
                     heapq.heappush(heap, (nd, v))
         return None
 
-    on_path: list = [[] for _ in paths_mm]
+    routes: dict = {}
     placed, outside, problems = [], [], []
     for w in wires:
         wname = str(w.get("name"))
@@ -833,49 +893,104 @@ def size_paths_by_wire_sets(
             continue
         if a is None or b is None:
             off, why = (ends[0], why_a) if a is None else (ends[1], why_b)
-            problems.append(
-                {"wire": wname, "problem": f"end {off} not on the plan: {why}"}
-            )
+            problems.append({"wire": wname, "problem": f"end {off} not on the plan: {why}"})
             continue
         route = chain(a, b)
         if route is None:
-            problems.append(
-                {
-                    "wire": wname,
-                    "problem": f"no chain of paths between {ends[0]} and {ends[1]}",
-                }
-            )
+            problems.append({"wire": wname,
+                             "problem": f"no chain of paths between {ends[0]} and {ends[1]}"})
             continue
         placed.append(wname)
-        for pi in route:
-            on_path[pi].append(w)
+        routes[wname] = route
+    return {"routes": routes, "placed": placed, "outside": outside, "problems": problems}
+
+
+def size_paths_by_wire_sets(
+    paths_mm: list,
+    wires: list,
+    end_points_mm: dict,
+    rule: list,
+    default_mm: float,
+    snap_mm: float = 1.0,
+) -> dict:
+    """Which wires run through each path of a route plan, and the bundle diameter there.
+    paths_mm: [{name, points [[x,y,z] mm, ...]}]: the plan's polylines (graph: plan_graph). Their
+    END points are the nodes (ends within snap_mm are one node); a path end on the interior of
+    another path splits that path into pieces there (a branch partway along it). wires: [{name,
+    from, to ('REF.pin'), diameter_mm}]. end_points_mm: {'REF.pin': [x,y,z] mm}: where each wire
+    end enters the plan (its connector's fan join, else its stub end); an end sits on the node
+    nearest to it within snap_mm. Each wire with both ends on the plan runs along the shortest
+    chain of paths (pieces) between them. rule / default_mm: see covering_diameter_mm.
+    Returns {paths: [{name, wire_count, wires, diameter_mm, sized_by, bundle_estimate_mm,
+    pieces?}], junctions?, placed, outside (wires with no end on the plan: another stage),
+    problems [{wire | path, problem}] (one end off the plan, no chain of paths between the ends,
+    a path or a piece of it with no wire)}. A split path lists its pieces [{from_mm, to_mm,
+    wire_count, wires, diameter_mm}]; its wires are all the wires of its pieces, its wire_count,
+    diameter and sizing those of its biggest piece (the probe is sized for the thickest part)."""
+    graph = plan_graph(paths_mm, snap_mm)
+    walk = walk_wires(graph, wires, end_points_mm, snap_mm)
+    by_name = {str(w.get("name")): w for w in wires}
+    on_piece: list = [[] for _ in graph["pieces"]]
+    for wname, route in walk["routes"].items():
+        for k in route:
+            on_piece[k].append(wname)
+    order = {str(w.get("name")): i for i, w in enumerate(wires)}
+    problems = list(walk["problems"])
+
+    def sized(ws: list) -> tuple:
+        ods = [float(by_name[n].get("diameter_mm") or 0.0) for n in ws]
+        dia, how = covering_diameter_mm(len(ws), ods, rule, default_mm)
+        return dia, how, ods
 
     out_paths = []
-    for pi, ws in enumerate(on_path):
-        ods = [float(w.get("diameter_mm") or 0.0) for w in ws]
-        dia, how = covering_diameter_mm(len(ws), ods, rule, default_mm)
-        if not ws:
-            problems.append({"path": names[pi], "problem": "carries no wire"})
+    for pi, name in enumerate(graph["names"]):
+        ks = [k for k, pc in enumerate(graph["pieces"]) if pc["path"] == pi]
+        union = sorted({n for k in ks for n in on_piece[k]}, key=lambda n: order[n])
+        rows = []
+        for k in ks:
+            ws = sorted(on_piece[k], key=lambda n: order[n])
+            dia, how, ods = sized(ws)
+            rows.append((dia, len(ws), ws, how, ods, graph["pieces"][k]))
+        if rows:
+            dia, count, _, how, ods, _ = max(rows, key=lambda r: (r[0], r[1]))
+        else:  # fewer than 2 points: not in the graph
+            (dia, how, ods), count = sized([]), 0
+        if not union:
+            problems.append({"path": name, "problem": "carries no wire"})
         elif how == "covering_too_small":
-            problems.append({"path": names[pi], "problem": (
+            problems.append({"path": name, "problem": (
                 f"bundle {bundle_estimate_mm(ods):.2f} mm exceeds every covering_rule size for "
-                f"{len(ws)} wires: sized with the largest")})
-        out_paths.append(
-            {
-                "name": names[pi],
-                "wire_count": len(ws),
-                "wires": [str(w.get("name")) for w in ws],
-                "diameter_mm": round(dia, 4),
-                "sized_by": how,
-                "bundle_estimate_mm": round(bundle_estimate_mm(ods), 3) if ws else None,
-            }
-        )
-    return {
+                f"{count} wires: sized with the largest")})
+        row = {
+            "name": name,
+            "wire_count": count,
+            "wires": union,
+            "diameter_mm": round(dia, 4),
+            "sized_by": how,
+            "bundle_estimate_mm": round(bundle_estimate_mm(ods), 3) if count else None,
+        }
+        if len(ks) > 1:
+            row["pieces"] = [{"from_mm": round(pc["from_mm"], 3), "to_mm": round(pc["to_mm"], 3),
+                              "wire_count": n, "wires": ws, "diameter_mm": round(d, 4)}
+                             for d, n, ws, _, _, pc in rows]
+            if union:
+                for d, n, ws, _, _, pc in rows:
+                    if not n:
+                        problems.append({"path": name, "problem": (
+                            f"carries no wire from {pc['from_mm']:.1f} to {pc['to_mm']:.1f} mm "
+                            "along it")})
+        out_paths.append(row)
+    out = {
         "paths": out_paths,
-        "placed": placed,
-        "outside": outside,
+        "placed": walk["placed"],
+        "outside": walk["outside"],
         "problems": problems,
     }
+    if graph["junctions"]:
+        out["junctions"] = [{"path": graph["names"][j["path"]], "at_mm": j["at_mm"],
+                             "branch": j["branch"], "off_mm": j["off_mm"]}
+                            for j in graph["junctions"]]
+    return out
 
 
 def _is_num(v) -> bool:
@@ -996,6 +1111,7 @@ def merge_clearance_results(results: list, names: list, limit: int) -> dict:
     warnings, cleanup, probes, per_batch = [], [], [], []
     clear = True
     nearest = None
+    hidden = None
     for start, pl in results:
         n = int(pl.get("paths") or 0)
         batch_names = names[start : start + n]
@@ -1011,6 +1127,7 @@ def merge_clearance_results(results: list, names: list, limit: int) -> dict:
         ignored_viol += pl.get("ignored_violations") or []
         warnings += pl.get("path_warnings") or []
         cleanup += pl.get("cleanup") or []
+        hidden = merge_hidden_skipped(hidden, pl.get("hidden_skipped"))
         if pl.get("probe_component"):
             probes.append(pl["probe_component"])
         if pl.get("nearest_mm") is not None and (
@@ -1058,6 +1175,8 @@ def merge_clearance_results(results: list, names: list, limit: int) -> dict:
         merged["unswept_paths"] = unswept
     if probes:
         merged["probe_components"] = probes
+    if hidden:
+        merged["hidden_skipped"] = hidden
     merged["batches"] = per_batch
     merged["clear"] = clear
     merged["cleanup"] = cleanup
@@ -1073,7 +1192,74 @@ _PASS_KEYS = (
     "surface_only_neighbours",
     "surface_only_warning",
     "not_measured_neighbours",
+    "include_hidden",
 )
+
+
+def merge_hidden_skipped(
+    a: dict | None, b: dict | None, largest: int = 5
+) -> dict | None:
+    """Union of two hidden_skipped reports (check_interference / check_path_clearance /
+    occupancy_grid with include_hidden=False): components and without_box_components by name,
+    largest by box diagonal (the `largest` biggest kept), count = distinct components named
+    (at least each report's own count)."""
+    if not a:
+        return dict(b) if b else None
+    if not b:
+        return dict(a)
+
+    def _names(key: str) -> list:
+        out: list = []
+        for r in (a, b):
+            out += [n for n in r.get(key) or [] if n not in out]
+        return out
+
+    def _diag(e: dict) -> float:
+        s = e.get("size_mm") or [0, 0, 0]
+        return math.sqrt(sum(float(v) ** 2 for v in s))
+
+    big: dict = {}
+    for e in (a.get("largest") or []) + (b.get("largest") or []):
+        big.setdefault(e.get("component"), e)
+    names = _names("components")
+    no_box = _names("without_box_components")
+    out = dict(a)
+    out["components"] = names
+    out["largest"] = sorted(big.values(), key=_diag, reverse=True)[:largest]
+    out["count"] = max(
+        len(names) + len(no_box), int(a.get("count") or 0), int(b.get("count") or 0)
+    )
+    if no_box or a.get("without_box") or b.get("without_box"):
+        out["without_box"] = max(
+            len(no_box), int(a.get("without_box") or 0), int(b.get("without_box") or 0)
+        )
+        out["without_box_components"] = no_box
+    return out
+
+
+def hidden_skipped_summary(h: dict, largest: int = 3) -> dict:
+    """A short hidden_skipped for a verdict: count, the largest few (component, size_mm),
+    without_box."""
+    out = {
+        "count": h.get("count"),
+        "largest": [
+            {"component": e.get("component"), "size_mm": e.get("size_mm")}
+            for e in (h.get("largest") or [])[:largest]
+        ],
+    }
+    if h.get("without_box"):
+        out["without_box"] = h["without_box"]
+    return out
+
+
+def hidden_skipped_warning(h: dict) -> str:
+    """One line naming the hidden components a grid or check left out."""
+    names = [e.get("component") for e in (h.get("largest") or [])[:3]]
+    more = f" (largest: {', '.join(str(n) for n in names)})" if names else ""
+    return (
+        f"{h.get('count')} hidden component(s) in or near the region were left out "
+        f"(include_hidden=false){more}: their space shows free; rebuild with include_hidden=true"
+    )
 
 
 def label_hits(pl: dict, start: int, names: list) -> None:

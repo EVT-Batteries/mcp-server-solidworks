@@ -53,7 +53,15 @@ namespace SolidworksExecution.Services
                     var parent = c.GetParent() as IComponent2;
                     if (parent != null)
                     {
-                        nested.Add(ComponentPath(c) + " (open '" + SafeComponentPath(parent) + "' and delete it there)");
+                        // Deleting through the top would edit the sub-assembly's file behind the
+                        // caller's back (and needs an in-context edit): name what to open instead,
+                        // and the instance's path below that sub-assembly (its own tree can number
+                        // it differently: check with component_status there).
+                        string path = ComponentPath(c), parentPath = ComponentPath(parent);
+                        string inner = path.StartsWith(parentPath + "/", StringComparison.OrdinalIgnoreCase)
+                            ? path.Substring(parentPath.Length + 1) : LastSegment(path);
+                        nested.Add(path + ": its parent sub-assembly '" + parentPath + "' is the file '" + SafeComponentPath(parent)
+                            + "'; open_document that file and delete_components '" + inner + "' there, then check_rebuild the top");
                         continue;
                     }
                     if (!comps.Contains(c)) comps.Add(c);

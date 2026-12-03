@@ -2,6 +2,12 @@
 
 ## Sketches and features
 
+- **Exit the sketch on every failure**: after `Insert3DSketch` / `EditSketch`, exit in a `finally`
+  (`Insert3DSketch(true)` / `InsertSketch(true)`), or the next call fails `SKETCH_ACTIVE`
+  (`create_3d_path` does; `ConnectorPins.cs` and `BuildProbeSweep` not yet).
+- **Fillet twin**: `adapters/claude/service_loop.py` `drawn_length` repeats `DrawFilletedPolyline`
+  exactly (straight-through skip, leg slack, shared-leg scaling): change both together.
+
 - **Selecting features**: `Extension.SelectByID2(name, "3DSKETCH", ...)` failed on 3D sketches
   that exist; select the `IFeature` object itself with `feature.Select2(append, mark)` (mark 4 =
   sweep path).

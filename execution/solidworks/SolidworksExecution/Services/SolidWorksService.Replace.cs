@@ -59,68 +59,126 @@ namespace SolidworksExecution.Services
                             : ComponentNotFoundMessage(asm, name));
                 }
                 string oldFile = comp.GetPathName();
+                string oldFull = NormalizePath(oldFile);
+                string newFull = NormalizePath(file);
+                bool SamePath(string a, string bFull) => string.Equals(NormalizePath(a), bFull, StringComparison.OrdinalIgnoreCase);
 
-                // Instances of the old file at this level, with their transforms, to check afterwards.
-                var before = new Dictionary<string, double[]>(StringComparer.OrdinalIgnoreCase);
+                // Instances of the old file at this level, with their component IDs and transforms,
+                // and the instances of the new file that were there already (not replaced ones).
+                // A replaced instance is renamed after the new file ("<new file>-<n>"), so the
+                // read-back finds it by component ID, else by name, else by its old transform.
+                var before = new List<ReplacedInstance>();
+                var preExistingNew = new HashSet<int>();
+                var preExistingNewNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var o in (asm.GetComponents(true) as object[]) ?? new object[0])
-                    if (o is IComponent2 c && string.Equals(c.GetPathName(), oldFile, StringComparison.OrdinalIgnoreCase))
-                        before[c.Name2] = (c.Transform2?.ArrayData as double[]) ?? new double[0];
+                {
+                    if (!(o is IComponent2 c)) continue;
+                    string cp = SafeComponentPath(c);
+                    if (SamePath(cp, oldFull))
+                        before.Add(new ReplacedInstance
+                        {
+                            Name = c.Name2, Id = SafeId(c),
+                            Xf = (c.Transform2?.ArrayData as double[]) ?? new double[0]
+                        });
+                    else if (SamePath(cp, newFull))
+                    {
+                        int id = SafeId(c);
+                        if (id != int.MinValue) preExistingNew.Add(id); else preExistingNewNames.Add(c.Name2);
+                    }
+                }
 
                 doc.ClearSelection2(true);
                 bool sel = comp.Select4(false, null, false);
-                bool ok = sel && asm.ReplaceComponents2(file, config, all, 0 /* swReplaceComponentsConfiguration_MatchName */, reattach);
+                bool ok = sel && asm.ReplaceComponents2(newFull, config, all, 0 /* swReplaceComponentsConfiguration_MatchName */, reattach);
                 doc.ClearSelection2(true);
                 if (!ok)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "REPLACE_FAILED", $"ReplaceComponents2 failed (selected={sel}) for '{name}' -> {file}.");
                 try { doc.ForceRebuild3(false); } catch { }
 
-                // Read back: the replaced instances now use the new file, at the same transforms.
-                var replaced = new JArray();
-                int moved = 0;
+                // Read back. Candidates: instances that use the new file and were not there before,
+                // plus any instance that kept an old component ID but no longer uses the old file
+                // (SOLIDWORKS may resolve the new file to another path).
+                var beforeIds = new HashSet<int>(before.Where(b => b.Id != int.MinValue).Select(b => b.Id));
+                var candidates = new List<KeyValuePair<IComponent2, int>>();
+                var still = new JArray();
                 foreach (var o in (asm.GetComponents(true) as object[]) ?? new object[0])
                 {
-                    if (!(o is IComponent2 c) || !string.Equals(c.GetPathName(), file, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!(o is IComponent2 c)) continue;
+                    string cp = SafeComponentPath(c);
+                    int id = SafeId(c);
+                    if (SamePath(cp, oldFull))
+                    {
+                        if ((id != int.MinValue && beforeIds.Contains(id)) || before.Any(b => string.Equals(b.Name, c.Name2, StringComparison.OrdinalIgnoreCase)))
+                            still.Add(c.Name2);
+                        continue;
+                    }
+                    bool isNew = SamePath(cp, newFull) && !(id != int.MinValue ? preExistingNew.Contains(id) : preExistingNewNames.Contains(c.Name2));
+                    bool keptId = id != int.MinValue && beforeIds.Contains(id);
+                    if (isNew || keptId) candidates.Add(new KeyValuePair<IComponent2, int>(c, id));
+                }
+
+                var replaced = new JArray();
+                int moved = 0;
+                var used = new HashSet<ReplacedInstance>();
+                foreach (var kv in candidates)
+                {
+                    var c = kv.Key;
                     var t = (c.Transform2?.ArrayData as double[]) ?? new double[0];
-                    double dmax = -1;
-                    // SOLIDWORKS renames a replaced instance after the new file and may renumber it:
-                    // match by name, else by identical rotation + nearest translation.
-                    double[] tb = null;
-                    if (!before.TryGetValue(c.Name2, out tb) && t.Length >= 12)
+                    string by = null;
+                    ReplacedInstance src = null;
+                    if (kv.Value != int.MinValue)
+                    {
+                        src = before.FirstOrDefault(b => !used.Contains(b) && b.Id == kv.Value);
+                        if (src != null) by = "component_id";
+                    }
+                    if (src == null)
+                    {
+                        src = before.FirstOrDefault(b => !used.Contains(b) && string.Equals(b.Name, c.Name2, StringComparison.OrdinalIgnoreCase));
+                        if (src != null) by = "name";
+                    }
+                    if (src == null && t.Length >= 12)
                     {
                         double best = double.MaxValue;
-                        foreach (var kv in before)
+                        foreach (var b in before)
                         {
-                            if (kv.Value.Length < 12) continue;
-                            double d = 0;
-                            for (int i = 0; i < 12; i++) d = Math.Max(d, Math.Abs(t[i] - kv.Value[i]));
-                            if (d < best) { best = d; tb = kv.Value; }
+                            if (used.Contains(b) || b.Xf.Length < 12) continue;
+                            double d = MaxAbsDiff(t, b.Xf);
+                            if (d < best) { best = d; src = b; }
+                        }
+                        if (src != null) by = "transform";
+                    }
+                    double dmax = -1;
+                    if (src != null)
+                    {
+                        used.Add(src);
+                        if (src.Xf.Length >= 12 && t.Length >= 12)
+                        {
+                            dmax = MaxAbsDiff(t, src.Xf);
+                            if (dmax > 1e-6) moved++;
                         }
                     }
-                    if (tb != null && tb.Length >= 12 && t.Length >= 12)
-                    {
-                        dmax = 0;
-                        for (int i = 0; i < 12; i++) dmax = Math.Max(dmax, Math.Abs(t[i] - tb[i]));
-                        if (dmax > 1e-6) moved++;
-                    }
-                    replaced.Add(new JObject
+                    var entry = new JObject
                     {
                         ["component"] = c.Name2,
+                        ["was"] = src?.Name,
+                        ["matched_by"] = by,
                         ["transform_change"] = dmax < 0 ? null : (JToken)Math.Round(dmax, 9)
-                    });
+                    };
+                    string cp = SafeComponentPath(c);
+                    if (!SamePath(cp, newFull)) entry["file"] = cp;
+                    replaced.Add(entry);
                 }
-                var still = before.Keys.Where(k => FindComponentByName(asm, k) is IComponent2 c
-                    && string.Equals(c.GetPathName(), oldFile, StringComparison.OrdinalIgnoreCase)).ToList();
 
                 var result = new JObject
                 {
                     ["assembly"] = doc.GetTitle(),
                     ["old_file"] = oldFile,
-                    ["new_file"] = file,
+                    ["new_file"] = newFull,
                     ["replaced_count"] = replaced.Count,
                     ["replaced"] = replaced,
                     ["moved_count"] = moved,
-                    ["still_old_file"] = new JArray(still),
+                    ["still_old_file"] = still,
                     ["note"] = "Not saved. Mates on the old geometry may now be broken: run check_rebuild, then save the assembly."
                 };
                 var response = new ExecutionResponse
@@ -151,6 +209,21 @@ namespace SolidworksExecution.Services
             {
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "INTERNAL_ERROR", ex.Message);
             }
+        }
+
+        // An instance of the old file before replace_component: what the read-back matches.
+        private sealed class ReplacedInstance
+        {
+            public string Name;
+            public int Id;
+            public double[] Xf;
+        }
+
+        private static double MaxAbsDiff(double[] a, double[] b)
+        {
+            double d = 0;
+            for (int i = 0; i < 12; i++) d = Math.Max(d, Math.Abs(a[i] - b[i]));
+            return d;
         }
 
         // ---- save helpers (save_document) -------------------------------------------------
@@ -185,17 +258,16 @@ namespace SolidworksExecution.Services
         /// <summary>Why a file must not be saved, or null. Read-only locations (e.g. released CAD
         /// in a synced document library) come from the environment variable
         /// SOLIDPILOT_READONLY_PATHS: ';'-separated path fragments, case-insensitive (set it in
-        /// adapters/claude/.env or the MCP server's env; the execution server inherits it).
-        /// With a root, only files under it.</summary>
+        /// adapters/claude/.env or the MCP server's env; the execution server inherits it), plus
+        /// the fragments the adapter sends with the request. With a root, only files under it.</summary>
         private static string SaveBlockReason(string path, string rootDir)
         {
             if (string.IsNullOrEmpty(path)) return "never saved (no path)";
             string full = NormalizePath(path);
-            string ro = System.Environment.GetEnvironmentVariable("SOLIDPILOT_READONLY_PATHS") ?? "";
-            foreach (var frag in ro.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+            // The server's own fragments and the ones the adapter sent (SolidWorksService.ReadOnlyPaths.cs).
+            foreach (var f in ReadOnlyFragments())
             {
-                string f = frag.Trim();
-                if (f.Length > 0 && full.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0)
+                if (full.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0)
                     return $"read-only location ('{f}' in SOLIDPILOT_READONLY_PATHS)";
             }
             if (rootDir != null && !full.StartsWith(rootDir, StringComparison.OrdinalIgnoreCase))

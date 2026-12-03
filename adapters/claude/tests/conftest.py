@@ -21,3 +21,21 @@ def _no_live_activity(monkeypatch):
     server = sys.modules.get("server")
     if server is not None:
         monkeypatch.setattr(server, "_get_activity", lambda *args, **kwargs: None)
+
+
+class _NoSolidWorks:
+    """A Windows layer with no processes: sw_activity reads nothing real in a test."""
+
+    def processes(self):
+        return {}
+
+
+@pytest.fixture(autouse=True)
+def _no_live_windows_or_read_only_env(monkeypatch):
+    """A TIMEOUT error lists the open SOLIDWORKS dialogs (sw_activity.default_api): no real
+    windows unless a test injects its own fake. The read-only path guard compares this
+    adapter's SOLIDPILOT_READONLY_PATHS with the server's: unset unless a test sets it."""
+    import sw_activity
+
+    monkeypatch.setattr(sw_activity, "default_api", lambda: _NoSolidWorks())
+    monkeypatch.delenv("SOLIDPILOT_READONLY_PATHS", raising=False)

@@ -141,13 +141,17 @@ namespace SolidworksExecution.Services
                 // lines. Hide sketches and curves for the capture; restored in finally.
                 bool hideSketches = p?.Value<bool?>("hide_sketches") ?? isolate;
                 if (hideSketches) HideSketchesForCapture(modelDoc);
-                if (focusZoomed) { }
+                // zoom_box wins over the focus box when both are given: focus then only names what
+                // isolate shows (a small region of a large assembly, isolated and zoomed in one capture).
+                if (focusZoomed) info["zoomed_on"] = "focus";
                 else if (zb != null)
                 {
                     modelDoc.ViewZoomtofit2();
                     ZoomToModelBox(modelDoc, zb, margin);
+                    info["zoomed_on"] = "zoom_box";
                 }
-                else if (fit) modelDoc.ViewZoomtofit2();
+                else if (fit) { modelDoc.ViewZoomtofit2(); info["zoomed_on"] = "fit"; }
+                else info["zoomed_on"] = "none";
                 modelDoc.GraphicsRedraw2();
 
                 string dir = Path.GetDirectoryName(filePath);

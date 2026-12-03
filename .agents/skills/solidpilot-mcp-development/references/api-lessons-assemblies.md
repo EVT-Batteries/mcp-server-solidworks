@@ -130,4 +130,9 @@
   `GetSaveFlag`, parts before assemblies, only under `reference_root`, virtual `\VC~~\` documents
   skipped), skips unmodified documents unless `force`, and reports `unsaved_open_documents`.
 - Paths matching a fragment of the env variable `SOLIDPILOT_READONLY_PATHS` (inherited from the
-  adapter) are refused.
+  adapter, and sent by it with every request; `/` normalised to `\`) are refused, by every tool
+  that writes a file (`save_document`, `close_document(save)`, `import_step`,
+  `save_body_as_part`, `export_document`, `batch_export`, `flatten_route`, `route_drawing`).
+- **Replacing**: compare paths normalised (`Path.GetFullPath`); a replaced instance is renamed
+  after the new file, so find it by component ID, name or old transform. **Nested deletes**:
+  open the parent sub-assembly (the `NESTED_COMPONENT` error names it) and delete there.

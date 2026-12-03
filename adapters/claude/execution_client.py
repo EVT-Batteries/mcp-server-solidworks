@@ -31,6 +31,147 @@ class ExecutionLayerError(ToolError):
     reduced to a bare "Error executing tool <name>")."""
 
 
+# ---------------------------------------------------------------------------
+# Read-only paths: the execution server's save guard reads SOLIDPILOT_READONLY_PATHS from its OWN
+# environment. The adapter starts the exe only when nothing answers /health, so an exe started
+# another way (a dev script, another adapter) can run without the fragments. /health reports the
+# fragments the exe holds; before a call that writes a file the adapter compares them with its
+# own and refuses on a mismatch. It also sends its fragments with every request
+# (`readOnlyPaths`), which an exe that knows the field adds to its own.
+# ---------------------------------------------------------------------------
+READONLY_ENV = "SOLIDPILOT_READONLY_PATHS"
+
+# Tools that write a file through SOLIDWORKS (Save3 / SaveAs3): the document, a copy, a new part,
+# an export, the route assembly. close_document only with save=True. check_path_clearance's probe
+# part goes to the temp folder and is not listed.
+SAVE_TOOLS = frozenset({
+    "save_document", "import_step", "save_body_as_part", "export_document", "batch_export",
+    "flatten_route", "route_drawing",
+})
+
+RESTART_HINT = (
+    "The execution server was started with another environment than this adapter. Restart it "
+    f"from this adapter: check that no other session uses it (GET {ACTIVITY_ENDPOINT} shows "
+    "busy=false, and no one else holds documents open through it), stop it "
+    "(PowerShell: Stop-Process -Name SolidworksExecution), then call ensure_ready: the adapter "
+    "starts it again with its own environment. Or set the same SOLIDPILOT_READONLY_PATHS for "
+    "whatever starts the exe."
+)
+
+
+def is_save_call(tool_name: str, params: dict | None) -> bool:
+    """True for a call that can write a file through SOLIDWORKS (SAVE_TOOLS, close_document with
+    save=True)."""
+    if tool_name in SAVE_TOOLS:
+        return True
+    return tool_name == "close_document" and bool((params or {}).get("save"))
+
+
+def adapter_read_only_fragments() -> list[str]:
+    """This adapter's read-only path fragments (env SOLIDPILOT_READONLY_PATHS, ';'-separated,
+    trimmed, empty ones dropped), as written."""
+    raw = os.environ.get(READONLY_ENV) or ""
+    return [f.strip() for f in raw.split(";") if f.strip()]
+
+
+def _norm_fragment(fragment: str) -> str:
+    """The form the execution server matches in: '/' as '\\', case-insensitive."""
+    return fragment.strip().replace("/", "\\").casefold()
+
+
+def read_only_mismatch(health: dict) -> str | None:
+    """Why the execution server's read-only fragments (from /health or /ensure_ready) do not cover
+    this adapter's, or None when they do. Fragments the server holds beyond the adapter's only
+    make its guard stricter and are no mismatch. A server too old to report them counts as a
+    mismatch only when the adapter has fragments."""
+    mine = {_norm_fragment(f): f for f in adapter_read_only_fragments()}
+    if not mine:
+        return None
+    if not isinstance(health, dict) or "readOnlyPaths" not in health:
+        return ("the execution server does not report its read-only paths (built before /health "
+                f"listed them), so its save guard may run without this adapter's {len(mine)} "
+                "fragment(s)")
+    theirs = {_norm_fragment(str(f)) for f in health.get("readOnlyPaths") or []}
+    missing = [mine[k] for k in mine if k not in theirs]
+    if not missing:
+        return None
+    pid = f" (pid {health['serverPid']})" if health.get("serverPid") else ""
+    return (f"the execution server{pid} lacks {len(missing)} of this adapter's {len(mine)} "
+            f"read-only path fragment(s) {missing}; it holds {len(theirs)}")
+
+
+def check_read_only_paths(tool_name: str) -> None:
+    """Before a call that writes a file: refuse it (ExecutionLayerError, the call is not sent)
+    when the execution server's read-only fragments do not cover this adapter's. A server that
+    does not answer passes: the call itself then starts it from this adapter, with this
+    environment. Never restarts the server (another session may hold documents through it)."""
+    if not adapter_read_only_fragments():
+        return
+    try:
+        with _http_client(timeout=HTTP_TIMEOUT) as client:
+            response = client.get(HEALTH_ENDPOINT)
+        health = response.json() if response.status_code == 200 else None
+    except httpx.ConnectError:
+        return
+    except Exception as ex:  # noqa: BLE001 - unknown means refused, never a silent save
+        health, why = None, f"{type(ex).__name__}: {ex}"
+    else:
+        why = None if isinstance(health, dict) else f"HTTP {response.status_code} from /health"
+    if why is not None:
+        _log(f"!! {tool_name} refused: read-only paths not verified ({why})")
+        raise ExecutionLayerError(
+            f"READ_ONLY_PATHS_UNVERIFIED | {tool_name} was NOT sent: the execution server's "
+            f"read-only paths could not be read ({why}). Check /health (ensure_ready), then retry.")
+    mismatch = read_only_mismatch(health)
+    if mismatch:
+        _log(f"!! {tool_name} refused: {mismatch}")
+        raise ExecutionLayerError(
+            f"READ_ONLY_PATHS_MISMATCH | {tool_name} was NOT sent: {mismatch}. {RESTART_HINT}")
+
+
+def server_notes(info: dict) -> str:
+    """ensure_ready's account of the execution server's environment: read_only_paths ok / none,
+    or a WARNING with the restart hint on a mismatch; the running exe's build time, and a NOTE
+    when it is not the exe this adapter would start (an A/B run, another checkout)."""
+    mismatch = read_only_mismatch(info)
+    mine = adapter_read_only_fragments()
+    theirs = info.get("readOnlyPaths") or []
+    if mismatch:
+        text = (f" | WARNING READ_ONLY_PATHS_MISMATCH: {mismatch}. Calls that write files "
+                f"({', '.join(sorted(SAVE_TOOLS))}, close_document(save=True)) are refused "
+                f"until it is restarted. {RESTART_HINT}")
+    elif mine:
+        text = f" | read_only_paths=ok ({len(mine)} fragment(s))"
+    elif theirs:
+        text = f" | read_only_paths=server only ({len(theirs)} fragment(s), none set for this adapter)"
+    else:
+        text = " | read_only_paths=none (SOLIDPILOT_READONLY_PATHS is not set)"
+    exe = info.get("exePath")
+    if exe:
+        text += f" | exe_built={info.get('exeBuiltUtc')}"
+        try:
+            same = os.path.normcase(os.path.abspath(exe)) == os.path.normcase(
+                os.path.abspath(EXECUTION_EXE_PATH))
+        except (TypeError, ValueError):
+            same = True
+        if not same:
+            text += f" | NOTE the execution server runs {exe}, not this adapter's {EXECUTION_EXE_PATH}"
+    return text
+
+
+# A TIMEOUT error lists the open SOLIDWORKS dialogs (adapter-side Windows read, sw_activity.py):
+# a call that waits on a prompt shows the prompt in its error, without a second tool call.
+def _open_dialogs_note() -> str:
+    """' | open_dialogs=...' (or '| open_dialogs=none'); a failure is reported in the note and
+    never raised, so it cannot hide the TIMEOUT it is appended to."""
+    try:
+        import sw_activity as _swa
+
+        return _swa.open_dialogs_note()
+    except Exception as ex:  # noqa: BLE001 - a diagnostic must never replace the real error
+        return f" | open_dialogs=unknown ({type(ex).__name__}: {ex})"
+
+
 # Serializes auto-start so two concurrent tool calls hitting a down server don't each
 # spawn a duplicate exe.
 _spawn_lock = threading.Lock()
@@ -234,7 +375,12 @@ def call_tool(tool_name: str, operation_id: str, state_version: int, params: dic
 
     With profiling on (SOLIDPILOT_PROFILE=1) the request asks the server for the call's phase
     spans; they go to the profile file and are taken out of the returned body.
+
+    A call that writes a file (is_save_call) is first checked against the server's read-only
+    paths and refused, unsent, on a mismatch (check_read_only_paths).
     """
+    if is_save_call(tool_name, params):
+        check_read_only_paths(tool_name)
     if not _prof.ENABLED:
         return _call_tool(tool_name, operation_id, state_version, params, timeout, False)
     with _prof.exec_call(tool_name, operation_id, params) as call:
@@ -254,6 +400,9 @@ def _call_tool(tool_name: str, operation_id: str, state_version: int, params: di
     }
     if profile:   # an execution server built before the profiler ignores the field
         payload["profile"] = True
+    read_only = adapter_read_only_fragments()
+    if read_only:   # the server's save guard adds them to its own (older servers ignore the field)
+        payload["readOnlyPaths"] = ";".join(read_only)
 
     _log(f"-> {tool_name} op={operation_id} sv={state_version}")
 
@@ -276,6 +425,7 @@ def _call_tool(tool_name: str, operation_id: str, state_version: int, params: di
             "check_rebuild) before retrying, since a model-changing call may still complete. "
             "Raise HTTP_TIMEOUT / LONG_HTTP_TIMEOUT / TIMEOUT_RECOVER_WAIT in "
             "adapters/claude/.env for long calls, or narrow the call (e.g. name the components)."
+            + _open_dialogs_note()
         )
     except httpx.HTTPError as ex:
         _log(f"<- {tool_name} HTTP_ERROR {type(ex).__name__}: {ex}")

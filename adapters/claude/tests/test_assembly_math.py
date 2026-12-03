@@ -478,3 +478,49 @@ def test_merge_clearance_results_global_indices_and_names():
     assert am.merge_clearance_results(
         [(0, dict(clear)), (1, dict(clear))], ["a", "b"], 5
     )["clear"]
+
+
+def test_merge_clearance_results_unions_hidden_skipped():
+    def batch(names, largest, no_box=()):
+        h = {
+            "count": len(names) + len(no_box),
+            "components": list(names),
+            "largest": largest,
+            "note": "n",
+        }
+        if no_box:
+            h["without_box"] = len(no_box)
+            h["without_box_components"] = list(no_box)
+        return {
+            "paths": 1,
+            "interference_count": 0,
+            "interferences": [],
+            "clear": True,
+            "include_hidden": False,
+            "hidden_skipped": h,
+        }
+
+    cover = {"component": "Cover-1", "size_mm": [400.0, 300.0, 2.0]}
+    wall = {"component": "Wall-1", "size_mm": [10.0, 500.0, 600.0]}
+    bolt = {"component": "Bolt-1", "size_mm": [5.0, 5.0, 20.0]}
+    m = am.merge_clearance_results(
+        [
+            (0, batch(["Cover-1", "Bolt-1"], [cover, bolt])),
+            (1, batch(["Cover-1", "Wall-1"], [wall, cover], no_box=["Sub-2"])),
+        ],
+        ["a", "b"],
+        5,
+    )
+    h = m["hidden_skipped"]
+    assert h["components"] == ["Cover-1", "Bolt-1", "Wall-1"]
+    assert [e["component"] for e in h["largest"]] == ["Wall-1", "Cover-1", "Bolt-1"]
+    assert h["count"] == 4 and h["without_box"] == 1
+    assert m["include_hidden"] is False
+    s = am.hidden_skipped_summary(h, largest=1)
+    assert s == {
+        "count": 4,
+        "largest": [{"component": "Wall-1", "size_mm": [10.0, 500.0, 600.0]}],
+        "without_box": 1,
+    }
+    assert "4 hidden component(s)" in am.hidden_skipped_warning(h)
+    assert am.merge_hidden_skipped(None, None) is None

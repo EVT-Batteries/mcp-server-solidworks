@@ -27,6 +27,7 @@ and its `references/` (`build-and-test.md`, `api-lessons-*.md`).
 | `plan_probe_sizes` | Walks a route's from-to wires through a bundle plan, sizes each path by a covering rule, and writes a probe file for `check_path_clearance(paths_file=...)`. |
 | `find_corridor` | Pure-Python bend-radius-feasible corridor planner (`corridor.py`) over an `occupancy_grid` (or saved `grid_file`), returning ranked filleted polylines and `probe_paths`. |
 | `check_plan` | One call per route plan iteration: `route_path` dry run (only the problems: sharp junctions, no room, cycles), `plan_probe_sizes`, then a probe offline against a saved grid or live in the top document (batched, then back to the route's document); one compact verdict, full JSON and probe file in `out_dir`. |
+| `plan_from_route` | Adapter-side: reads a drawn route (or plain 3D sketches, `measure_curves(include_geometry)`) back into a `{fan_out, paths}` plan file (`route_plan.py`): branches split at nodes, stubs (matched to `routing_status` stub ends within 0.05 mm) and fan legs dropped with their joins filled in, paths ordered for `route_path`, checked with `validate_plan`; `lengths=True` gives wire lengths of a sketch-only route along the plan. |
 | `route_bundle_lengths` | Read-only: one length per bundle of a harness drawing from a routed route, so each wire's bundles sum to its cut length: segment groups by wire set (`exact_set`), connector end legs (`end_leg`), least squares with a weak segment prior (`lsq`); matrix rank, residuals, warnings, optional CSV. |
 | `sw_activity` / `answer_dialog` | Adapter-side, through the Windows API (never queued behind a running SolidWorks call): main window title, UI responsiveness, CPU load, open dialogs with text and buttons, optional window grab; clicks the exactly named button of the one matching dialog. |
 | Phases, activity, profiling mode | The execution server marks the phases of each call (`Infrastructure/Profiler.cs`): `GET /api/tool/activity` gives the running call, its phase and for how long (shown by `job_status` and `sw_activity` as `server=...`), and with `SOLIDPILOT_PROFILE=1` the adapter writes one JSON line per tool call with the server's spans (`profiler.py`, summary: `profile_summary.py`). Written and unit-tested offline; not yet built into `bin/Debug` nor run live. |
@@ -88,9 +89,32 @@ Changes to upstream tools:
   filleted paths + fan legs + stubs, `predicted_lengths`, `predicted_total` with `terminations`)
   and compares builds of one harness (`variants` [{name, route, plan}], `tolerance_mm`).
 - `ensure_ready` reports `attached_pid` in its contract too.
+- Read-only paths (2026-12-03): `/health` reports the fragments the exe holds; the adapter sends
+  its own with every request and the save guard uses both (`/` normalised); a call that writes a
+  file is refused with `READ_ONLY_PATHS_MISMATCH` when the exe lacks one of the adapter's
+  fragments. Guarded now as well (they had no guard): `close_document(save=True)`,
+  `import_step`, `save_body_as_part`, `export_document`, `batch_export`,
+  `save_document(assembly_as_part)`. `ensure_ready` and every tool error report
+  `adapter_stale` (adapter `.py` files or the contract changed since start); a TIMEOUT error
+  lists the open SOLIDWORKS dialogs.
+- Clash checks (2026-12-03): `include_hidden` defaults to true on `occupancy_grid`,
+  `check_path_clearance`, `check_interference`, `check_plan` and `find_corridor` (the last two
+  take it now); with false they report `hidden_skipped`. The voxel rasteriser is COM-free
+  (`VoxelRaster.cs`) with a miss self-check; the grid reports per-component triangle counts and
+  `components_without_voxels`. Grid probes keep the decoded grid per file version.
+- Readers (2026-12-03): `component_status(out_path)`; the box cache also checks the
+  sub-assemblies above each component (open-document update stamp + file write time);
+  `analyze_model(mass_properties)` gives mass, material, density; `compare_parts(detail=
+  'features')`; `replace_component` matches replaced instances by ID / name / transform
+  (`was`); `get_selection` gives the component, world pick point and component-side index;
+  `screenshot` lets `zoom_box` win over `focus` (`zoomed_on`); `compact` on `check_rebuild` and
+  `measure_curves`; `create_3d_path` exits its sketch on every failure and takes
+  `service_loop` / `dry_run` (`service_loop.py`, twin of the C# `DrawFilletedPolyline`: keep
+  both in step); `plan_probe_sizes` / predicted lengths split a path where a branch starts
+  partway along it.
 
 Each tool is registered in the contract (`tool-schemas.json`), the adapter and the README, and the
-adapter tests pass (87 tools, 164 offline tests in `adapters/claude/tests/`: contract and resource
+adapter tests pass (88 tools, 257 offline tests in `adapters/claude/tests/`: contract and resource
 surface, error passing, assembly math, corridor planner, fillet math and plan check, grid probe,
 wire-length prediction and termination tables, bundle lengths, SOLIDWORKS activity / dialogs on a
 fake Windows layer, and the adapter-side tools with an injected execution server).
@@ -106,11 +130,13 @@ fake Windows layer, and the adapter-side tools with an injected execution server
   suites cover the adapter side only (see above).
 - **Not yet verified live**: `import_from_to(replaces)` without save prompts,
   `start_job(auto_answer)` clicking a real SOLIDWORKS prompt, `route_follow(max_follow_move)`,
-  an empty covering export naming `wires_without_path` (HANDOVER "Live verification").
+  an empty covering export naming `wires_without_path`, and everything of the 2026-12-03 batch
+  except `create_3d_path(service_loop)` (HANDOVER "Still to run live").
 - **Predicted lengths are close, not exact.** Junctions between paths (stub end, fan join,
   breakout) carry no arc, as SOLIDWORKS draws them; a converging fan leg with two bends is
   estimated (its second bend taken equal to the first, error a fraction of a mm,
-  `predicted_estimated`).
+  `predicted_estimated`). A branch node inside a corner's fillet is flagged as a problem and the
+  wires turning there are estimated.
 - **The grid probe is accurate to about one voxel.** A voxel is occupied when any surface touches
   it, and a grid truncated by its time budget or with skipped lightweight components shows their
   space as free: confirm the final route with the live `check_path_clearance`.
@@ -174,38 +200,16 @@ fake Windows layer, and the adapter-side tools with an injected execution server
 ## Next improvements
 
 Most useful first. Py = adapter only, C# = needs the execution server and live SOLIDWORKS.
+Items 0-0d, 6, 9, 17 and 19 were done on 2026-12-03 (see "Added"); the numbers of the others
+are kept because the handover and skills cite them.
 
-0. **Read-only paths can be missing from a running execution server** (Py + C#, safety). The
-   save guard (`SaveBlockReason`) and `file_dependencies`' `read_only_location` read
-   `SOLIDPILOT_READONLY_PATHS` from the execution server's own environment. The adapter only
-   starts the exe when nothing answers `/health`, so an exe started any other way (a benchmark or
-   dev script, another adapter with another environment) runs without the variable and the guard
-   is silently off. Seen once: `file_dependencies` on a released file reported
-   `in_read_only_location: 0`; after stopping the exe and `ensure_ready`, 1. Fix: `/health`
-   returns the fragments the server holds; `ensure_ready` and every save-type call compare them
-   with the adapter's environment and restart the exe (when idle) or refuse to save on a
-   mismatch; or the adapter sends the fragments with each save request. The same holds for any
-   other setting read from the exe's environment.
-0b. **`out_path` on `component_status`, feature diff in `compare_parts`** (Py, C#).
-   `component_status` of a 370-component sub-assembly with transforms is about 58 kB: give it
-   `out_path` like the other large readers (before / after position diffs around a part swap).
-   `compare_parts(detail='features')`: list the feature-tree differences of two versions of a
-   part (added / removed / suppressed features, changed dimensions by name, old -> new) instead
-   of two full `analyze_model(features)` dumps compared by hand.
-0c. **Hidden components in clash checks** (Py + C#, safety). Users hide large parts (an
-   enclosure) for a better view, but a hidden part is still there. `occupancy_grid`,
-   `check_path_clearance` and `check_interference` skip hidden components unless
-   `include_hidden=True`, and say nothing about what they skipped. `check_plan(probe='live')` and
-   `find_corridor`'s own grid hard-code `include_hidden=False` (no parameter), so a plan can pass
-   both through a hidden wall. Fix: `include_hidden` on `check_plan` and `find_corridor` (passed
-   through), and every clash reader reports the hidden components it skipped in or near its region
-   (count and the largest few by box). Consider defaulting `include_hidden` to true for the
-   clash checks, keeping false for display-only readers.
-0d. **Read a part's material** (C#). No tool reads it: `analyze_model(mass_properties)` gives volume,
-   area and centre of gravity only, and only `set_part_material` (a write) touches the material.
-   Add the material name and database, density and mass to `mass_properties`
-   (`IPartDoc.GetMaterialPropertyName2`, `IMassProperty`), per configuration when they differ, so
-   a new part can copy a neighbour's material without asking the user.
+0e. **Sketch left in edit mode on an exception** (C#). `create_3d_path` exits its sketch on every
+   failure now; the same gap remains in `ConnectorPins.cs` (an exception in `CreatePoint`, ~line
+   599) and in `PathClearance.cs` `BuildProbeSweep` (an exception in `DrawFilletedPolyline`,
+   ~line 352): exit the sketch in a `finally`.
+0f. **Unknown parameters on a successful call** (Py). A stale adapter is reported by
+   `ensure_ready` and in every tool error (`adapter_stale`), but a successful call still drops
+   parameters the loaded adapter does not know without a word.
 
 1. **Find faces by geometry in `add_mate`** (C#). Select a mate face by normal, a point on it and
    a tolerance instead of an index: no slow full face dump, no part / component index mismatch.
@@ -226,30 +230,19 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
    multi-branch junctions; test whether `IComponent2.GetTessTriangles` returns data for
    lightweight components in large-assembly mode and whether `IPartDoc.GetTessTriangles` covers
    hidden / surface-only bodies without falling back to per-face tessellation.
-5. **Region boxes follow-ups (`component_status(region)`)** (C#). Verify whether moving nested
-   components always bumps the top assembly's `GetUpdateStamp()`, and consider sharing the
-   tessellation / box cache with face queries.
-6. **Branch nodes partway along a path** (Py). The wire walk of `plan_probe_sizes`, its predicted
-   lengths and `check_plan` make graph nodes only at path end points: a branch starting partway
-   along another path is not joined to it.
+5. **Region boxes follow-ups (`component_status(region)`)** (C#). Consider sharing the
+   tessellation / box cache with face queries. (Moving nested components does not bump the top's
+   `GetUpdateStamp()`; the box cache now checks the sub-assemblies above each component.)
 7. **Route by named points** (C#). Feed `create_3d_path` named points (a connection-point table),
    or anchor routes to sketch points or reference points on the connector components, so that
    moving a part updates its routes without redrawing.
 8. **Tests of the C# tools**. The fillet math is tested offline on its Python twin
    (`corridor.py`); `create_3d_path`'s own C# fillet and the response shapes of the C# tools
    still have live checks only (a C# unit test project or recorded responses).
-9. **Target length / service loop in `create_3d_path`** (C#). Variants of one harness must have
-   equal bundle lengths; `plan_probe_sizes(variants=...)` now gives the per-wire spread before
-   drawing, but the caller still bisects a loop size with about 30 draws per bundle. An optional
-   `service_loop` `{after_point, station_m, turn_toward, step, target_length_m, min_radius_m,
-   style}` inserts the loop on the chosen leg, solves its size for the target, draws once,
-   checks the solved length, and fails when the extra length is too small for a loop whose bends
-   keep `min_radius_m`. `style='circle'` (default; harness practice forbids U detours): four
-   corners of a square of side 2R rounded with ~0.95 R, crossing over the incoming leg `step`
-   higher; the length grows ~6.9 mm per mm of R, so solve R by bisection on the fillet math (no
-   draw per step). `style='u'`: depth d in closed form, 2d - 4r(2 - pi/2) added for four 90°
-   bends of radius r. Test: a 1 m straight route lengthened to 1.05 m within 1e-6, no two
-   non-adjacent segments closer than `step`.
+9. **Service loop in a Routing route** (Py). `create_3d_path(service_loop)` sizes and draws a loop
+   for a target length (done); still missing: a `service_loop` per path in `route_path(paths)` /
+   `route_follow` plans, so variants of one harness come out equal in Routing too (the
+   `dry_run` points can be pasted into a plan by hand meanwhile).
 10. **Change report** (Py + C# reads). Compare a local copy against the released files
     (read-only) and list per document the added / removed / suppressed components, changed
     transforms, mates and configurations: the input for handing changes back to the CAD owner
@@ -272,23 +265,19 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
 16. **Interference with a temporary configuration swap** (Py). `check_interference(
     use_configurations={file_fragment: config}, restore=true)`: switch surface-only parts to
     their solid configuration, check, switch back, report the restore.
-17. **Route plan from an existing route** (Py). `measure_curves(as_route=True)` returns each
-    sketch's corner points and radii; still missing: a `{fan_out, paths}` plan with branches split
-    at nodes and stub ends dropped, ready for `route_path` / `route_follow` / `check_plan`.
 18. **`connector_cavities` numbering and search** (C#). `numbering` takes a start corner and row /
     column order; add schemes (counter-clockwise, serpentine), `max_depth` for recessed rows,
     `min_size` relative to the terminal, and `digits=true` to list small faces near the rear face
     with their loop count (moulded numbers).
-19. **Lengths of sketch-only routes** (Py). `route_bundle_lengths` and the cut lengths need a
-    Routing route; for a plain `create_3d_path` harness, `measure_curves` could sum a chain of
-    sketches connector to connector, so wire lengths come out directly.
 20. Smaller: the `route_path` dry run should simulate the new route-point ends that earlier paths
     of the same call create (C#); `screenshot(isolate)` still shows other routes' tubes; fan legs
     could report their filleted length and pin from the C# fan code (removes the estimate in
     predicted lengths); `component_status` could read a part-number property for the
-    `terminations_map='auto'` match; a TIMEOUT error could list the open SOLIDWORKS dialogs
-    (`sw_activity`) by itself; `route_follow` `timings_s` could add an open-document count if a
-    cheap server call reports it.
+    `terminations_map='auto'` match; `route_follow` `timings_s` could add an open-document count
+    if a cheap server call reports it; `find_corridor(grid_file)` still parses its file on every
+    call (reuse `grid_probe`'s cache); the C# dry-run junction check (`JunctionKinks`) is not
+    verified for a branch node partway along a leg; `get_selection` face / edge `normal`,
+    `point`, `start`, `end` stay in the part frame.
 21. **Speed on large assemblies** (C#; measure each with the profiling mode before and after,
     `references/build-and-test.md` "Profiling a session"). Every cross-process call costs ~1-5 ms,
     and every COM object a call returns costs about as much again (an object array of 656 sketch
@@ -318,10 +307,8 @@ Most useful first. Py = adapter only, C# = needs the execution server and live S
     `check_plan` live with the per-body boxes (fewer neighbours should also mean fewer
     lightweight resolves: measured 35 instead of 68, but 93 s, so the first call stays ~3 min:
     SOLIDWORKS loading); (b) `cleanup_probe` of `check_path_clearance` (`DeleteSelection2` 4.3 s
-    + `CloseDoc` 3.9 s): keeping the probe part open between calls would save ~5 s per probe;
-    (c) the grid probe re-reads and decodes its
-    `grid_file` on every call (keep the decoded grid per path + modification time in the
-    adapter). Measured and left: `MergePoints` after each polyline (8 s per 136 polylines, it
+    + `CloseDoc` 3.9 s): keeping the probe part open between calls would save ~5 s per probe
+    ((c), the grid probe's decoded-grid cache, is done). Measured and left: `MergePoints` after each polyline (8 s per 136 polylines, it
     joins the next polyline's snapped ends), component listings (1-2 s in a quiet session),
     the construction flag in the `GetLines2` header (undocumented, ~1 s per read). Prompts: read a SOLIDWORKS-drawn message through
     UI Automation / MSAA so `auto_answer` can match the question; let a rule name the button

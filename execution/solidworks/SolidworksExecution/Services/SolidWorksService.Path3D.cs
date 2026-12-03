@@ -33,6 +33,10 @@ namespace SolidworksExecution.Services
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                     "COM_ATTACH_FAILED", "SolidWorks process not found or COM not registered.");
 
+            // Set while this call holds a sketch open: every exit before the normal one (a failed
+            // check, an exception while drawing) leaves the sketch in `finally`, so the next call
+            // does not meet SKETCH_ACTIVE.
+            IModelDoc2 sketchOpenIn = null;
             try
             {
                 var p = request.Params as JObject;
@@ -105,6 +109,7 @@ namespace SolidworksExecution.Services
                     }
                 }
                 if (!redraw) sm.Insert3DSketch(true);
+                sketchOpenIn = modelDoc;
 
                 var active = sm.ActiveSketch;
                 if (active == null || !active.Is3D())
@@ -181,6 +186,7 @@ namespace SolidworksExecution.Services
 
                 string name = (active as IFeature)?.Name;
                 sm.Insert3DSketch(true);   // exit the 3D sketch (new or edited)
+                sketchOpenIn = null;
                 modelDoc.ClearSelection2(true);
 
                 IFeature sketchFeat = !string.IsNullOrEmpty(name) ? FindFeatureByName(modelDoc, name, null) : null;
@@ -244,6 +250,28 @@ namespace SolidworksExecution.Services
             {
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "UNEXPECTED_ERROR", ex.Message);
             }
+            finally
+            {
+                if (sketchOpenIn != null) ExitSketchAfterFailure(sketchOpenIn);
+            }
+        }
+
+        // Leaves whatever sketch is still being edited after a failed create_3d_path (a 3D sketch
+        // with Insert3DSketch, a 2D one with InsertSketch); never throws, the failure is reported
+        // already. A new sketch keeps what was drawn before the failure; a redrawn one may have
+        // lost its old segments.
+        private static void ExitSketchAfterFailure(IModelDoc2 modelDoc)
+        {
+            try
+            {
+                var sm = modelDoc.SketchManager;
+                var open = sm?.ActiveSketch;
+                if (open == null) return;
+                if (open.Is3D()) sm.Insert3DSketch(true);
+                else sm.InsertSketch(true);
+                modelDoc.ClearSelection2(true);
+            }
+            catch { }
         }
 
         public ExecutionResponse SweepCircular(ToolRequest request)
