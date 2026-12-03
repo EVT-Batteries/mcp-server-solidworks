@@ -98,6 +98,38 @@ def test_all_difference_kinds():
     assert "dimensions_changed:" in text and "IDENTICAL" not in text
 
 
+def test_dimension_matched_across_document_names():
+    # Two versions are two files: feature dimensions carry the document name.
+    a = _recipe(
+        [
+            {
+                "name": "Boss-Extrude1",
+                "type": "Extrusion",
+                "dimensions": [
+                    {"name": "D1@Boss-Extrude1@Plug.Part", "value_si": 0.005}
+                ],
+            },
+            {
+                "name": "Sketch1",
+                "type": "ProfileFeature",
+                "dimensions": [{"name": "D1@Sketch1", "value_si": 0.02}],
+            },
+        ]
+    )
+    b = json.loads(json.dumps(a))
+    b["features"][0]["dimensions"][0] = {
+        "name": "D1@Boss-Extrude1@Plug copy.Part",
+        "value_si": 0.006,
+    }
+    d = fd.diff_features(a, b)
+    assert d["dimensions_added"] == [] and d["dimensions_removed"] == []
+    ch = d["dimensions_changed"]
+    assert len(ch) == 1 and ch[0]["name"] == "D1@Boss-Extrude1"
+    assert ch[0]["a"] == 0.005 and ch[0]["b"] == 0.006
+    assert fd._dim_key("D1@Sketch1") == "D1@Sketch1"
+    assert fd._dim_key("D1@Boss-Extrude1@Top.Assembly") == "D1@Boss-Extrude1"
+
+
 def test_cap_in_text():
     a = _recipe([])
     b = _recipe([{"name": f"F{i}", "type": "X"} for i in range(40)])

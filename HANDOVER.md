@@ -46,8 +46,8 @@ Offline checks last run (2026-12-03): 257 pytest passing; `build.ps1` compile ch
 `route_follow` with `reimport` + `draw` as one call runs live through `start_job` (4.5 to 19 min
 per configuration on a 40-wire harness with four configurations, each run writing its
 `status_path` file). A 50-wire refresh with `max_follow_move` 0.0005 ran three times on a local
-copy (2026-12-01): no prompt (`answered: []`), not stopped. Not verified yet: a stop by
-`max_follow_move` (under "Still to run live").
+copy (2026-12-01): no prompt (`answered: []`), not stopped. A stop by `max_follow_move` passed
+live 2026-12-03 (after the follow step and before the re-import; HANDOVER_LOG).
 Not yet exercised live: the draw path of `route_path` kink checks (`SHARP_JUNCTION`).
 
 ## Active / Blocked
@@ -99,14 +99,9 @@ are listed as unreviewed in `docs/DECISIONS.md` (2026-12-01).
 
 ### Still to run live (they change the model: on a local copy, on a real connector move)
 
-- an empty covering export on a route with detached stubs names `wires_without_path`;
-- check `route_follow(route=<route>, plan=<plan.json>, reimport=False, draw=False, max_follow_move=0.001,
-      document=<route doc title>)` on a route whose connector was moved a few mm -> stopped_by_max_follow_move
-      'after the follow step', nothing drawn; `document` in the summary. With document='Nonexistent.SLDASM' ->
-      ToolError "not open", no other call.
-- check `route_follow(..., reimport=True, draw=True, from_to=..., cable_library=..., max_follow_move=0.001)` with a
-      moved connector -> stopped 'before the re-import (nothing changed)': route unchanged (routing_status
-      same route name, no coverings file rewritten).
+- an empty covering export on a route with detached stubs names `wires_without_path` (a
+  connector moved 3 mm without a re-import still exported its covering: the wires keep their
+  segments; build the case after a replace-import whose stubs land off the route);
 - check Save-prompt check (C# TODO 12 + auto_answer), ONLY on the LOCAL CAD copy, with the route changed but
       unsaved (e.g. a route_path draw not saved): `start_job(tool='import_from_to', args='{"from_to":...,
       "cable_library":...,"replaces":"<route>","route_wires":false}', document='<top>', auto_answer=
@@ -118,42 +113,33 @@ are listed as unreviewed in `docs/DECISIONS.md` (2026-12-01).
       old route file not rewritten (deleted, not modified). If a prompt does show, answered lists the click. Watch
       with sw_activity meanwhile. Do NOT save the top. Then: a route still in edit mode is not made read-only and the result warns.
 
-Batch of 2026-12-03 (restart the MCP first; scratch documents or the local copy only):
+Batch of 2026-12-03, still open (the rest passed live 2026-12-03: HANDOVER_LOG):
 
-- **`occupancy_grid` flat-face gap, find the cause**: the rasteriser is proven complete offline
-  (a 1.5 m sheet of two triangles per face fills its whole slab), so the faces are lost before
-  it. `occupancy_grid(region=<patch over the plate>, resolution=0.001)`: read the plate's
-  `components[]` entry (`voxels`, `triangles`), `components_without_voxels`,
-  `skipped_lightweight`, `hidden_skipped`, `tessellation_sources`, `box_mismatch`.
-- Read-only guard: `ensure_ready` shows `read_only_paths=ok`, `adapter_stale=false`; an exe
-  started by hand without the variable -> `save_document` refused `READ_ONLY_PATHS_MISMATCH`;
-  `close_document(save=True)` / `export_document` on a released path -> `SAVE_REFUSED`, document
-  still open; a docstring edited on disk -> the next failing call says `adapter_stale=true`; a
-  modal dialog during a short TIMEOUT -> the error lists it.
-- Hidden parts: `check_interference(components=[<part beside a hidden one>], include_hidden=False)`
-  names it in `hidden_skipped`, the default finds the hit; same for `check_path_clearance`
-  through a hidden part and `occupancy_grid(include_hidden=False)`.
-- `replace_component(component='Plug-1', file_path=<other part, forward slashes>,
-  all_instances=False)` on a scratch assembly with two instances: count 1, `was`, `matched_by`
-  (tells whether `GetID` survives a replace), `still_old_file` the other instance.
-- Box cache: `component_status(boxes=True)`, move a part inside the sub-assembly opened alone,
-  save it, reopen the top: `box_cache` 'built (sub-assembly changed: ...)', new `box_mm`, then
-  'hit'.
-- `analyze_model('mass_properties')` on parts with a material, none, and two configurations with
-  different materials (`mass_kg` ~ volume x density); `component_status(out_path=...)`;
-  `compare_parts(detail='features')` on two copies with a changed dimension and a suppressed
-  feature.
+- Read-only guard: an exe started by hand without the variable -> `save_document` refused
+  `READ_ONLY_PATHS_MISMATCH`; a modal dialog during a short TIMEOUT -> the error lists it.
+- `analyze_model('mass_properties')` on two configurations with different materials
+  (`materials_by_configuration`): no tool sets a material per configuration
+  (`set_part_material` writes all of them); set one by hand in a scratch part.
+- `compare_parts(detail='features')` after an MCP restart: a changed dimension between two files
+  must come back as `dimensions_changed` (adapter fix of 2026-12-03, offline-tested).
 - `get_selection` with the user picking a face / edge on a nested part, a second instance, a
-  lightweight component and a tree component; `screenshot(focus, isolate=True, zoom_box)` ->
-  `zoomed_on: zoom_box`; `insert_component(config=<non-active>)` -> `applied_configuration`;
-  `delete_components(nested, dry_run=True)` message; `check_rebuild(compact=True)` and
-  `measure_curves(include_geometry=True, compact=True)` on a routed assembly.
-- `create_3d_path(service_loop={... "style":"u","step":0.03,"min_radius_m":0.01})`; a forced
-  failure after the sketch opened leaves no active sketch.
-- `plan_from_route(route=<route>, fan_out=<fan_out used>)` on a drawn route (route sketch found,
-  stubs within 0.05 mm, joins back), then `check_plan(plan=<plan_out>, probe='none')` clean;
-  `plan_from_route(lengths=True)` on two `create_3d_path` sketches vs `measure_curves`;
-  `check_plan` with a T-branch on a straight leg (C# `JunctionKinks`).
+  lightweight component and a tree component.
+- `create_3d_path`: a failure after the sketch opened leaves no active sketch (no input found
+  that throws there; see the empty-sketch bug below).
+
+Found live 2026-12-03 (fix next):
+
+- **`check_plan` / `route_path` dry run miss a T-branch that starts partway along a straight
+  leg**: `JunctionKinks` (`SolidWorksService.RouteBends.cs`) groups end points only, so a path end
+  on the inside of another path's leg (or of a route sketch line) finds no partner and is skipped
+  as "a new free node": a branch leaving at 90 deg gave `sharp_junctions: 0`, no `junctions`
+  entry. Fix: for an end with no end-point partner, also test the interiors of the call's
+  polyline legs and the sketch's lines (distance <= NodeTolerance, strictly inside) and take
+  both directions of that leg as partners. A plan read back by `plan_from_route` is not
+  affected (it splits the leg at the branch).
+- **`create_3d_path` returns COMPLETED with an empty sketch when SOLIDWORKS draws nothing**
+  (points 1,000 km out): `length_m` 0, an empty `3DSketch<n>` left in the part, only a warning.
+  Fail instead (nothing drawn) and delete the empty sketch.
 
 ### Open items (not already in TODO.md)
 
@@ -183,9 +169,8 @@ Routing and lengths:
   a tool to copy component references to every configuration.
 - Placement check per mated connector (which face of the plug sits in the header): a plug whose
   only connection point is on its mating face can sit backwards with no error anywhere.
-- `route_follow`: `max_follow_move` stop before the draw;
-  re-import without save prompts (close replaced documents without saving, report a blocking
-  dialog); take the document title to act on instead of the front document.
+- `route_follow`: the re-import without save prompts (close replaced documents without saving,
+  report a blocking dialog) still waits for its live check ("Still to run live").
 
 Clash checks and planning:
 
@@ -222,8 +207,10 @@ Part and sketch tools:
 ## Next Steps
 
 1. Read this file, then `TODO.md` "Next improvements" (ranked) and the skill for build and test steps.
-2. Restart the MCP, then run the 2026-12-03 live checks under "Still to run live" (scratch or
-   local copy only), first the `occupancy_grid` flat-face cause.
+2. Fix the two bugs under "Found live 2026-12-03" (T-branch kink check, empty `create_3d_path`
+   sketch), rebuild, restart the MCP, then run what is left under "Still to run live" (the
+   save-prompt check deletes and recreates a route file in the local copy: agree it with the
+   user first). The `occupancy_grid` flat-face gap was not a gap (HANDOVER_LOG 2026-12-03).
 3. Pick from "Open items": the service loop per path in `route_path` plans (TODO.md item 9),
    then `as_branches` + `bundles`, then `edit_sketch_entities`.
 4. Run the offline pytest suite (contract sync) before handing over; `git grep` the fork for project,

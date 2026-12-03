@@ -2,7 +2,8 @@
 
 Input: two analyze_model(features) recipes {feature_count, features:[{name, type, suppressed?,
 dimensions?:[{name, value_si}], ...}], equations:[...]}. Features are matched by name (a renamed
-feature shows as removed + added), dimensions by full name ("D1@Sketch1") over the whole tree.
+feature shows as removed + added), dimensions by full name without the document segment
+("D1@Sketch1", "D1@Boss-Extrude1" for "D1@Boss-Extrude1@Plug.Part") over the whole tree.
 """
 
 import json
@@ -19,13 +20,26 @@ def _features(recipe: dict) -> list[dict]:
     ]
 
 
+_DOC_SUFFIXES = (".part", ".assembly")
+
+
+def _dim_key(name: str) -> str:
+    """The dimension's name without its document segment: 'D1@Boss-Extrude1@Plug.Part' ->
+    'D1@Boss-Extrude1'. Two versions compared are two files with different names, so the full
+    name of every feature dimension differs between them."""
+    head, sep, last = name.rpartition("@")
+    if sep and head.count("@") >= 1 and last.lower().endswith(_DOC_SUFFIXES):
+        return head
+    return name
+
+
 def _dims(recipe: dict) -> dict:
-    """Dimension full name -> (value_si, feature name)."""
+    """Dimension name without its document segment -> (value_si, feature name)."""
     out = {}
     for f in _features(recipe):
         for d in f.get("dimensions") or []:
             if isinstance(d, dict) and d.get("name"):
-                out.setdefault(d["name"], (d.get("value_si"), f["name"]))
+                out.setdefault(_dim_key(d["name"]), (d.get("value_si"), f["name"]))
     return out
 
 
