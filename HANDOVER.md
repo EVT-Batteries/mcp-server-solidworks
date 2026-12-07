@@ -145,6 +145,13 @@ Found live 2026-12-03 (fix next):
 
 Routing and lengths:
 
+- `check_plan` dry run vs a redraw: the fan-join kink check counts the route's own drawn segments as
+  the straightest continuation (`straightest: "route"`), so a plan whose first path direction at a
+  fan join changed can pass `check_plan` and then fail `route_follow`'s dry run after the re-import
+  (no drawn route left): the route is replaced and left undrawn. Proposal: an option to leave the
+  route's own sketch out of the dry run (default when the plan replaces the route), or run
+  `route_follow`'s post-import dry run before the import. Seen 2026-12-07 (kinks 16.4 / 18.5 deg
+  reported as 14.1 by `check_plan`).
 - `route_path(target_length / vary)`: solve one free parameter (service-loop radius, node station) for
   a target wire length (`create_3d_path(service_loop)` does it for a plain sketch; TODO.md item 9).
 - Predicted wire lengths in a dry run (route segments a wire runs through plus both stubs); today the
