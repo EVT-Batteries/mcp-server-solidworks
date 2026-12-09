@@ -210,6 +210,11 @@ are kept because the handover and skills cite them.
 0f. **Unknown parameters on a successful call** (Py). A stale adapter is reported by
    `ensure_ready` and in every tool error (`adapter_stale`), but a successful call still drops
    parameters the loaded adapter does not know without a word.
+0g. **`check_plan` leaves the route's document active** (Py). It activates the `document` it
+   checks in and does not switch back, so the next call meant for the top assembly (e.g.
+   `component_status(region_frame_component=...)`) fails with COMPONENT_NOT_FOUND. Restore the
+   document that was active before (as the live probe already does for `top_document`), or name
+   the active document in the result.
 
 1. **Find faces by geometry in `add_mate`** (C#). Select a mate face by normal, a point on it and
    a tolerance instead of an index: no slow full face dump, no part / component index mismatch.
