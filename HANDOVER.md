@@ -145,6 +145,18 @@ Found live 2026-12-03 (fix next):
 
 Routing and lengths:
 
+- (2026-12-09, real assembly) `find_corridor` on a saved 1 mm grid returned no candidate for a
+  100 mm drop through a crowded region: every attempt was rejected at the first leg ("leg 0 ...
+  is 2.0 mm, the corners need 33 mm"), also with `lead` 2 mm. Worked around offline: a Euclidean
+  distance transform of the grid (free clearance per voxel), slices of it and a scan for vertical
+  columns with clearance >= the bundle radius over a z range. Ideas: let the voxel search start
+  after a straight lead it may extend; a read-only `clearance_map` tool (slice / column scan of
+  a saved grid) for planning by hand.
+- (2026-12-09) `component_status` on an assembly opened in Large Design Review returned
+  instance names without their parent path (`Part<1>`), so nested matches were useless; the
+  window title showed `[Viewing]`. Idea: `ensure_ready` / `component_status` report the mode and
+  warn that paths and edits need a normal open.
+
 - `check_plan` dry run vs a redraw: the fan-join kink check counts the route's own drawn segments as
   the straightest continuation (`straightest: "route"`), so a plan whose first path direction at a
   fan join changed can pass `check_plan` and then fail `route_follow`'s dry run after the re-import
