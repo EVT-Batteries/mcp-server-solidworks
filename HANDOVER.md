@@ -145,6 +145,27 @@ Found live 2026-12-03 (fix next):
 
 Routing and lengths:
 
+- (2026-12-09, real assembly) **Dry run null reference with a wide `max_kink_deg`**: a plan whose
+  branch meets a trunk at ~90 deg (a deliberate T-breakout: two wires of the branch head for
+  opposite ends of the trunk) dry-runs fine at the default 15 deg (one `SHARP_JUNCTION`), but
+  `check_plan(max_kink_deg=89.8 / 90 / 91)` fails in step `dry_run` and `route_follow(max_kink_deg=91)`
+  in step `follow` with "Object reference not set to an instance of an object" (on a freshly
+  imported route and on a drawn one). Looks like the junction bookkeeping once a near-90 deg
+  junction is *accepted* (the `straightest` neighbour lookup?). Worked around: dry run over the
+  execution server at the default, then `route_path(allow_sharp_junctions=True)` directly, then
+  `route_covering` and `routing_status` by hand. Ideas: fix the null reference; give
+  `route_follow` / `check_plan` an `allow_sharp_junctions` (or a list of accepted junctions) so a
+  deliberate T needs no hand-run draw.
+- (2026-12-09) **A component inserted into a sub-assembly opened in its own window does not show
+  in the open top assembly** (`component_status`, `occupancy_grid`, probes) after saving the
+  sub-assembly and even after `check_rebuild(rebuild=True)` of the top; re-applying the instance's
+  configuration (`set_component_state(<sub>-1, referenced_configuration=<its config>)`) refreshed
+  it. Idea: `insert_component` / `save_document` report "open parents may be stale" or refresh them.
+- (2026-12-09) `route_bundle_lengths` `exact_set`: when a wire left out of the fit
+  (`exclude_wires`) still runs through segments of the route, a bundle whose membership lacks that
+  wire can lock onto a segment by coincidence of the remaining wire set (a 20 mm riser piece taken
+  as a 57 mm bundle): exact matches should compare wire sets without the excluded wires on both
+  sides, or report the coincidence.
 - (2026-12-09, real assembly) `find_corridor` on a saved 1 mm grid returned no candidate for a
   100 mm drop through a crowded region: every attempt was rejected at the first leg ("leg 0 ...
   is 2.0 mm, the corners need 33 mm"), also with `lead` 2 mm. Worked around offline: a Euclidean
