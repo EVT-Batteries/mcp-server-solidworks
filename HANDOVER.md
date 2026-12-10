@@ -156,6 +156,13 @@ Routing and lengths:
   `route_covering` and `routing_status` by hand. Ideas: fix the null reference; give
   `route_follow` / `check_plan` an `allow_sharp_junctions` (or a list of accepted junctions) so a
   deliberate T needs no hand-run draw.
+- (2026-12-10) **`component_status(include_mates=True)` returned `mates: []` for two sub-assembly
+  components that had four mates** (a bolt sub-assembly mated by its nested washer / screw parts to
+  a module, the assembly opened in its own window). The mates only showed as errors in
+  `check_rebuild` after the components were moved and fixed. Likely cause: mates whose entities sit
+  on a nested part of the component are not attributed to it. Idea: attribute a mate to every
+  ancestor of its referenced components, and have `place_component(fixed=True)` warn when mates
+  still reference the component or its children.
 - (2026-12-09) **A component inserted into a sub-assembly opened in its own window does not show
   in the open top assembly** (`component_status`, `occupancy_grid`, probes) after saving the
   sub-assembly and even after `check_rebuild(rebuild=True)` of the top; re-applying the instance's
